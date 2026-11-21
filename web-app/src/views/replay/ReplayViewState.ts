@@ -12,6 +12,8 @@ export interface IntegrityOpState {
     progressIndex: number;
     progressTotal: number;
     resultSummary: string | null;
+    /** A fix proposed by Check All. The user reviews it before it is applied. */
+    proposal?: any | null;
 }
 
 const MIN_RANGE_SPAN_MS = 4 * 60 * 60 * 1000; // 4 hours

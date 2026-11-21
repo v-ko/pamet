@@ -413,6 +413,7 @@ export class ReplayService {
         onProgress: (data: any) => void,
         onDone: (data: any) => void,
         onError: (err: string) => void,
+        body?: unknown,
     ): () => void {
         const abort = new AbortController();
         this._integrityAbort = abort;
@@ -421,8 +422,14 @@ export class ReplayService {
         const headers: Record<string, string> = {
             Authorization: `Bearer ${this._auth.token}`,
         };
+        if (body !== undefined) headers["Content-Type"] = "application/json";
 
-        fetch(url, { method: "POST", headers, signal: abort.signal })
+        fetch(url, {
+            method: "POST",
+            headers,
+            body: body === undefined ? undefined : JSON.stringify(body),
+            signal: abort.signal,
+        })
             .then(async (response) => {
                 if (!response.ok) {
                     onError(`HTTP ${response.status}: ${response.statusText}`);
@@ -435,6 +442,7 @@ export class ReplayService {
                 }
                 const decoder = new TextDecoder();
                 let buffer = "";
+                let completed = false;
 
                 while (true) {
                     const { done, value } = await reader.read();
@@ -448,8 +456,10 @@ export class ReplayService {
                         if (line.startsWith("data: ")) {
                             const payload = JSON.parse(line.slice(6));
                             if (payload.type === "done") {
+                                completed = true;
                                 onDone(payload);
                             } else if (payload.type === "error") {
+                                completed = true;
                                 onError(payload.message);
                             } else {
                                 onProgress(payload);
@@ -457,6 +467,7 @@ export class ReplayService {
                         }
                     }
                 }
+                if (!completed) onError('History operation disconnected before completion. Run Check All again.');
             })
             .catch((err) => {
                 if (err.name !== "AbortError") {
@@ -470,7 +481,7 @@ export class ReplayService {
         return () => abort.abort();
     }
 
-    /** Check all history for mismatches (linear replay). */
+    /** Replay all history and get one proposed fix (linear replay). */
     checkAllHistory(
         onProgress: (data: any) => void,
         onDone: (data: any) => void,
@@ -479,13 +490,14 @@ export class ReplayService {
         return this._runIntegritySSE("check-all", onProgress, onDone, onError);
     }
 
-    /** Repair all mismatched hashes (linear replay + fix). */
-    repairHashes(
+    /** Apply a fix the user approved. The backend applies it only if a rerun proposes it again. */
+    applyHistoryFix(
+        proposal: unknown,
         onProgress: (data: any) => void,
         onDone: (data: any) => void,
         onError: (err: string) => void,
     ): () => void {
-        return this._runIntegritySSE("repair-hashes", onProgress, onDone, onError);
+        return this._runIntegritySSE("apply-fix", onProgress, onDone, onError, proposal);
     }
 
     /** Cancel any running integrity operation. */

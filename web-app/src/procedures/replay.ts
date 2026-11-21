@@ -8,39 +8,66 @@ import { ReplayPanelViewState } from "@/views/replay/ReplayViewState";
 
 const log = getLogger("ReplayProcedures");
 
-/** Start a long-running integrity operation (check or repair) with progress tracking. */
-export function startIntegrityOp(
-    state: ReplayPanelViewState,
-    method: "checkAllHistory" | "repairHashes",
-) {
-    const svc = pamet.replayService;
-    replayActions.setIntegrityOp(state, { status: "running", progressIndex: 0, progressTotal: 0, resultSummary: null });
+type IntegrityRun = (
+    onProgress: (data: any) => void,
+    onDone: (data: any) => void,
+    onError: (err: string) => void,
+) => void;
 
-    svc[method](
+/** Run a long-running integrity operation with progress tracking. */
+function runIntegrityOp(state: ReplayPanelViewState, run: IntegrityRun, onDone: (data: any) => void) {
+    replayActions.setIntegrityOp(state, { status: "running", progressIndex: 0, progressTotal: 0, resultSummary: null });
+    run(
         (data) => {
             replayActions.setIntegrityOp(state, {
                 ...state.integrityOp,
-                progressIndex: data.index ?? data.step ?? state.integrityOp.progressIndex,
-                progressTotal: data.total ?? data.totalSteps ?? state.integrityOp.progressTotal,
+                progressIndex: data.index ?? state.integrityOp.progressIndex,
+                progressTotal: data.total ?? state.integrityOp.progressTotal,
             });
         },
-        (data) => {
-            let summary: string;
-            if (data.fixed !== undefined) {
-                summary = `Repaired ${data.fixed} of ${data.total} commits.`;
-                void buildReplayIndex();
-            } else if (data.mismatches !== undefined) {
-                summary = `Checked ${data.total} commits: ${data.mismatches} mismatches found.`;
-            } else {
-                summary = "Done.";
-            }
-            if (data.log_path) {
-                alert(`${summary}\n\nOpening diagnostics log:\n${data.log_path}`);
-            }
-            replayActions.setIntegrityOp(state, { status: "done", progressIndex: 0, progressTotal: 0, resultSummary: summary });
-        },
+        onDone,
         (err) => {
             replayActions.setIntegrityOp(state, { status: "error", progressIndex: 0, progressTotal: 0, resultSummary: `Error: ${err}` });
+        },
+    );
+}
+
+/** Check all history. If there are problems, keep the proposed fix for review. */
+export function checkAllHistory(state: ReplayPanelViewState) {
+    runIntegrityOp(
+        state,
+        (...callbacks) => pamet.replayService.checkAllHistory(...callbacks),
+        (data) => {
+            const problems: { message: string }[] = data.problems ?? [];
+            const summary = problems.length
+                ? `Checked ${data.total} commits. ${problems.map(p => p.message).join(". ")}`
+                : `Checked ${data.total} commits: no problems found.`;
+            replayActions.setIntegrityOp(state, {
+                status: "done", progressIndex: 0, progressTotal: 0, resultSummary: summary,
+                proposal: data.proposal ?? null,
+            });
+        },
+    );
+}
+
+/** Apply a fix that the user approved, then restart recording if the project records history. */
+export function applyHistoryFix(state: ReplayPanelViewState, proposal: unknown) {
+    const projectId = pamet.appViewState.currentProjectId;
+    runIntegrityOp(
+        state,
+        (...callbacks) => pamet.replayService.applyHistoryFix(proposal, ...callbacks),
+        (data) => {
+            replayActions.setIntegrityOp(state, {
+                status: "done", progressIndex: 0, progressTotal: 0,
+                resultSummary: `Fix applied. Backup: ${data.backup_path}`,
+            });
+            if (!projectId || pamet.appViewState.currentProjectId !== projectId) return;
+            // A replay error stops recording. Recording checks history again when it starts.
+            if (pamet.loadProjectProperties(projectId)?.record_all_changes) {
+                pamet.storageService.sendToAddon(projectId, 'HistoryAddon', { type: 'setEnabled', enabled: true })
+                    .catch(e => log.error('Failed to restart change history', e));
+            }
+            void buildReplayIndex();
         },
     );
 }
@@ -88,6 +115,8 @@ export async function buildReplayIndex(): Promise<void> {
     try {
         const index = await service.buildProjectIndex(
             (processed, total) => {
+                // A stale build must not reopen the dialog that the current build closed.
+                if (!isCurrentBuild()) return;
                 const description = total !== null
                     ? `Processed ${processed} / ${total} commits`
                     : `Processed ${processed} commits\u2026`;

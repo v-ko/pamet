@@ -1,5 +1,8 @@
 import asyncio
+import copy
 import threading
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from sivkit.libs.model import dump_to_dict
@@ -9,7 +12,6 @@ from sivkit.storage.delta import Delta
 from sivkit.storage.hash_tree import build_hash_tree
 from sivkit.storage.in_memory_store import InMemoryStore
 from sivkit.storage.sqlite_vcs_adapter import SqliteVcsAdapter
-from sivkit.storage.vcs_diagnostics import HashCheckProgress
 
 from pamet.model.page import Page
 from pamet.services import full_change_history_service as history_module
@@ -23,8 +25,10 @@ from pamet.services.full_change_history_service import (
 )
 
 
-def _commit(store: InMemoryStore, page: Page, commit_id: str, parent_id: str) -> Commit:
-    delta = Delta.from_changes([Change.create(page)])
+def _record(
+    store: InMemoryStore, changes: list[Change], commit_id: str, parent_id: str
+) -> Commit:
+    delta = Delta.from_changes(changes)
     # Advance the project even if history later rejects this commit.
     store.apply_delta(delta)
     return Commit(
@@ -35,6 +39,16 @@ def _commit(store: InMemoryStore, page: Page, commit_id: str, parent_id: str) ->
         message="test",
         delta_data=delta.asdict(),
     )
+
+
+def _commit(store: InMemoryStore, page: Page, commit_id: str, parent_id: str) -> Commit:
+    return _record(store, [Change.create(page)], commit_id, parent_id)
+
+
+def _renamed(page: Page, name: str) -> Page:
+    renamed = page.copy()
+    renamed.path = f"{name}.canvas.html"
+    return renamed
 
 
 def test_recording_and_recovery(tmp_path):
@@ -69,9 +83,14 @@ def test_recording_and_recovery(tmp_path):
         assert patch.snapshot_hash == project_hash
         assert await service.verify_and_reconcile(state, project_hash) == result
 
-        # Explicit repair fixes the hash; reconciliation alone must not conceal it.
-        repair = await service.start_integrity(True, lambda _: None)
-        assert repair["fixed"] == 1
+        # Check All proposes new hashes; reconciliation alone must not conceal them.
+        checked = await service.start_check(list(project.find()), lambda _: None)
+        [problem] = checked["problems"]
+        assert problem["commit_ids"] == ["c3"]
+        fixed = await service.start_fix(
+            list(project.find()), checked["proposal"], lambda _: None
+        )
+        assert fixed["head_id"] == patch.id and Path(fixed["backup_path"]).exists()
         assert (await service.verify_and_reconcile(state, project_hash))[
             "mismatches"
         ] == 0
@@ -100,6 +119,19 @@ def test_recording_and_recovery(tmp_path):
             last.asdict(),
             bad.asdict(),
         ]
+        # Check All discards that redundant tip.
+        checked = await service.start_check(list(project.find()), lambda _: None)
+        assert checked["history_error"] == checked["problems"][0]["message"]
+        proposal = checked["proposal"]
+        assert proposal["actions"] == [{"type": "discard", "commit_id": bad.id}]
+        fixed = await service.start_fix(list(project.find()), proposal, lambda _: None)
+        assert fixed["head_id"] == last.id
+        assert (
+            await service.verify_and_reconcile(
+                [dump_to_dict(e) for e in project.find()],
+                build_hash_tree(project).root_hash(),
+            )
+        )["mismatches"] == 0
         await service.close()
 
     asyncio.run(check())
@@ -118,10 +150,35 @@ def test_unused_history_stays_unwritten(tmp_path, existing_db):
         mismatch = await service.verify_and_reconcile([], "stale")
         assert mismatch["head_id"] == "" and mismatch["hashes_disagree"]
         if existing_db:
-            assert (await service.start_integrity(True, lambda _: None))["total"] == 0
+            assert (await service.start_check([], lambda _: None))["total"] == 0
             assert (await service.commit_graph()).branch("main") is None
         await service.close()
         assert db_path.exists() == existing_db
+
+    asyncio.run(check())
+
+
+def test_unreadable_history_moves_aside(tmp_path):
+    async def check():
+        db_path = tmp_path / "change-history.db"
+        garbage = b"not a database" * 100
+        db_path.write_bytes(garbage)
+        service = FullChangeHistoryService(db_path)
+        empty_hash = build_hash_tree(InMemoryStore()).root_hash()
+
+        # An unreadable database stops recording; Check All proposes a new history.
+        with pytest.raises(HistoryVerificationError, match="unreadable"):
+            await service.verify_and_reconcile([], empty_hash)
+        checked = await service.start_check([], lambda _: None)
+        assert checked["proposal"]["new_history"]
+
+        # The approved reset keeps the old file, and recording starts a new history.
+        moved = await service.start_fix([], checked["proposal"], lambda _: None)
+        assert Path(moved["backup_path"]).read_bytes() == garbage
+        assert (await service.verify_and_reconcile([], empty_hash))["head_id"] == ""
+        with pytest.raises(HistoryVerificationError, match="readable"):
+            await service.start_fix([], {"new_history": True}, lambda _: None)
+        await service.close()
 
     asyncio.run(check())
 
@@ -135,7 +192,7 @@ def test_history_shutdown(tmp_path, monkeypatch, integrity_fails):
         release = threading.Event()
         order = []
 
-        def integrity(fix, on_progress, cancel=None):
+        def integrity(head, on_progress, cancel):
             loop.call_soon_threadsafe(started.set)
             assert release.wait(5), "integrity worker timed out"
             order.append("integrity")
@@ -149,13 +206,13 @@ def test_history_shutdown(tmp_path, monkeypatch, integrity_fails):
             order.append("append")
             return append_commits(commits)
 
-        monkeypatch.setattr(service, "_run_integrity", integrity)
+        monkeypatch.setattr(service, "_run_check", integrity)
         monkeypatch.setattr(service, "_append", append_after)
-        result = service.start_integrity(False, lambda _: None)
+        result = service.start_check([], lambda _: None)
         await asyncio.wait_for(started.wait(), 5)
         result.cancel()
         with pytest.raises(IntegrityRunningError):
-            service.start_integrity(False, lambda _: None)
+            service.start_check([], lambda _: None)
 
         commit = _commit(InMemoryStore(), Page(), "c1", "")
         append = asyncio.create_task(service.append([commit]))
@@ -191,14 +248,15 @@ def test_history_retry_and_close_preserve_recorded_edits(tmp_path, monkeypatch):
         started, release = asyncio.Event(), threading.Event()
         loop = asyncio.get_running_loop()
         replays = []
+        real_replay = history_module.replay
 
         def replay(*args, **kwargs):
             replays.append(commit.id)
             loop.call_soon_threadsafe(started.set)
             assert release.wait(5)
-            yield HashCheckProgress(0, 1, commit.id, "ok", commit.snapshot_hash)
+            return real_replay(*args, **kwargs)
 
-        monkeypatch.setattr(history_module, "verify_or_fix_hashes", replay)
+        monkeypatch.setattr(history_module, "replay", replay)
         try:
             # A disconnected caller's retry shares its unfinished check.
             request = asyncio.create_task(
@@ -240,5 +298,80 @@ def test_history_retry_and_close_preserve_recorded_edits(tmp_path, monkeypatch):
             commit.id
         ]
         await reopened.close()
+
+    asyncio.run(check())
+
+
+def test_fix_heals_lost_edits_forward_and_keeps_recorded_commits(tmp_path):
+    async def check():
+        service = FullChangeHistoryService(tmp_path / "history.db")
+        project = InMemoryStore()
+
+        def lose(*changes: Change) -> None:
+            project.apply_delta(Delta.from_changes(list(changes)))
+
+        # A lost update: c2 renames b to c, but history still has a.
+        a = Page(path="a.canvas.html")
+        c1 = _record(project, [Change.create(a)], "c1", "")
+        b = _renamed(a, "b")
+        lose(Change.update(a, b))
+        c2 = _record(project, [Change.update(b, _renamed(b, "c"))], "c2", "c1")
+        # A lost create: x exists only in the project state.
+        x = Page(path="x.canvas.html")
+        lose(Change.create(x))
+        c3 = _record(project, [Change.update(x, _renamed(x, "y"))], "c3", "c2")
+        # A redundant commit repeats c3.
+        c4 = replace(c3, id="c4", parent_id="c3")
+        # A lost delete: c6 creates z again with other values.
+        z = Page(path="z.canvas.html")
+        c5 = _record(project, [Change.create(z)], "c5", "c4")
+        lose(Change.delete(z))
+        c6 = _record(project, [Change.create(_renamed(z, "w"))], "c6", "c5")
+        await service.append([c1, c2, c3, c4, c5, c6])
+        head = list(project.find())
+        state = [dump_to_dict(e) for e in head]
+
+        # Strict replay finds the stale old values and stops recording.
+        with pytest.raises(HistoryVerificationError, match="Open history"):
+            await service.verify_and_reconcile(state, c6.snapshot_hash)
+
+        # Each fault is healed at its commit; no stored hash changes.
+        proposal = (await service.start_check(head, lambda _: None))["proposal"]
+        assert [(act["type"], act["commit_id"]) for act in proposal["actions"]] == [
+            ("patch", "c2"),
+            ("patch", "c3"),
+            ("discard", "c4"),
+            ("patch", "c6"),
+        ]
+
+        # The fix applies only the actions that a rerun proposes again.
+        tampered = copy.deepcopy(proposal)
+        tampered["actions"][0]["delta"] = {}
+        with pytest.raises(HistoryVerificationError, match="Fix rejected"):
+            await service.start_fix(head, tampered, lambda _: None)
+        assert not list(tmp_path.glob("*.backup-*"))
+
+        # Repairs go just before the failing commits, and recorded commits stay.
+        assert (await service.start_fix(head, proposal, lambda _: None))[
+            "head_id"
+        ] == "c6"
+        commits, _ = await service.get_commits_page("main", None, 20)
+        assert [c.id if c.message == "test" else c.message for c in commits] == [
+            "c1",
+            "History repair",
+            "c2",
+            "History repair",
+            "c3",
+            "c5",
+            "History repair",
+            "c6",
+        ]
+        assert await service.verify_and_reconcile(state, c6.snapshot_hash) == {
+            "head_id": "c6",
+            "mismatches": 0,
+            "hashes_disagree": False,
+        }
+        assert (await service.start_check(head, lambda _: None))["proposal"] is None
+        await service.close()
 
     asyncio.run(check())

@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
@@ -21,8 +22,6 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import FileResponse, StreamingResponse
-from PySide6.QtCore import QUrl
-from PySide6.QtGui import QDesktopServices
 from sivkit.libs.command import get_command
 from sivkit.libs.model import dump_to_dict
 from sivkit.storage.commit import Commit
@@ -454,7 +453,12 @@ async def change_history_commits(
 # ---------------------------------------------------------------------------
 
 
-def _start_integrity_run(project_id: str, fix: bool) -> StreamingResponse:
+def _start_integrity_run(
+    project_id: str,
+    start: Callable[
+        [FullChangeHistoryService, Callable[[dict | None], None]], asyncio.Future
+    ],
+) -> StreamingResponse:
     history_service = _history_service(project_id)
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
@@ -476,7 +480,7 @@ def _start_integrity_run(project_id: str, fix: bool) -> StreamingResponse:
     dss = pamet.desktop_storage_service()
     remove_close_callback = dss.register_close_callback(end_stream, project_id)
     try:
-        operation = history_service.start_integrity(fix, post)
+        operation = start(history_service, post)
     except IntegrityRunningError as exc:
         remove_close_callback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -484,12 +488,11 @@ def _start_integrity_run(project_id: str, fix: bool) -> StreamingResponse:
     def finished(result: asyncio.Future) -> None:
         try:
             summary = result.result()
-            QDesktopServices.openUrl(QUrl.fromLocalFile(summary["log_path"]))
-            if fix:
-                _set_history_error(project_id, None)
+            _set_history_error(project_id, summary.pop("history_error", None))
             post({"type": "done", **summary})
         except Exception as exc:
             log.exception("Change history integrity run failed")
+            _set_history_error(project_id, str(exc))
             post({"type": "error", "message": str(exc)})
         finally:
             post(None)
@@ -518,17 +521,24 @@ def _start_integrity_run(project_id: str, fix: bool) -> StreamingResponse:
     dependencies=[Depends(require_desktop_auth)],
 )
 async def change_history_check_all(project_id: str):
-    """Linear replay checking all stored hashes. Streams progress via SSE."""
-    return _start_integrity_run(project_id, fix=False)
+    """Replay all history and propose one fix. Streams progress via SSE."""
+    # Snapshot the project state on the loop; the store is loop-owned.
+    head = list(_project_runtime(project_id).store.find())
+    return _start_integrity_run(
+        project_id, lambda service, post: service.start_check(head, post)
+    )
 
 
 @desktop_router.post(
-    "/desktop/projects/{project_id}/changes/history/repair-hashes",
+    "/desktop/projects/{project_id}/changes/history/apply-fix",
     dependencies=[Depends(require_desktop_auth)],
 )
-async def change_history_repair_hashes(project_id: str):
-    """Linear replay fixing all mismatched hashes. Streams progress via SSE."""
-    return _start_integrity_run(project_id, fix=True)
+async def change_history_apply_fix(project_id: str, payload: dict = Body(...)):
+    """Apply a fix the user approved, if a rerun proposes it again. Streams progress via SSE."""
+    head = list(_project_runtime(project_id).store.find())
+    return _start_integrity_run(
+        project_id, lambda service, post: service.start_fix(head, payload, post)
+    )
 
 
 @desktop_router.get(

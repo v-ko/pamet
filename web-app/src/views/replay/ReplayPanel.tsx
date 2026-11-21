@@ -1,10 +1,11 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { observer } from "mobx-react-lite";
 import { ReplayControls } from "@/views/replay/ReplayControls";
+import { HistoryFixDialog } from "@/views/replay/HistoryFixDialog";
 import { ReplayPanelViewState } from "@/views/replay/ReplayViewState";
 import { replayActions } from "@/actions/replay";
 import { pamet } from "@/app/facade";
-import { buildReplayIndex, startIntegrityOp } from "@/procedures/replay";
+import { applyHistoryFix, buildReplayIndex, checkAllHistory } from "@/procedures/replay";
 import "@/views/replay/ReplayPanel.css";
 
 /**
@@ -19,6 +20,7 @@ export const ReplayPanel = observer(({
     useEffect(() => {
         void buildReplayIndex();
     }, []);
+    const [reviewing, setReviewing] = useState(false);
 
     const stopPropagation = (e: React.MouseEvent) => e.stopPropagation();
     const stopTouchPropagation = (e: React.TouchEvent) => e.stopPropagation();
@@ -66,26 +68,27 @@ export const ReplayPanel = observer(({
                     </div>
                     {integrityError && <div className="integrity-error" role="alert">{integrityError}</div>}
                     <div className="integrity-hint">
-                        Run Check All for diagnostics. Repair Hashes fixes hash mismatches;
-                        other replay errors may need separate repair.
+                        Run Check All to find problems. A proposed fix is applied only after you review it.
                     </div>
                     <div className="integrity-buttons">
                         <button
                             className="replay-panel-btn"
                             disabled={opRunning}
-                            onClick={() => startIntegrityOp(state, "checkAllHistory")}
-                            title="Check all commits for hash mismatches"
+                            onClick={() => checkAllHistory(state)}
+                            title="Check history replay and content hashes"
                         >
                             Check All
                         </button>
-                        <button
-                            className="replay-panel-btn"
-                            disabled={opRunning}
-                            onClick={() => startIntegrityOp(state, "repairHashes")}
-                            title="Re-generate all bad content hashes"
-                        >
-                            Repair Hashes
-                        </button>
+                        {op.proposal && (
+                            <button
+                                className="replay-panel-btn"
+                                disabled={opRunning}
+                                onClick={() => setReviewing(true)}
+                                title="Review the proposed fix before you apply it"
+                            >
+                                Review fix…
+                            </button>
+                        )}
                     </div>
                     {opRunning && (
                         <div className="integrity-progress">
@@ -101,6 +104,16 @@ export const ReplayPanel = observer(({
                         </div>
                     )}
                 </div>
+            )}
+            {reviewing && op.proposal && (
+                <HistoryFixDialog
+                    proposal={op.proposal}
+                    onApply={() => {
+                        setReviewing(false);
+                        applyHistoryFix(state, op.proposal);
+                    }}
+                    onClose={() => setReviewing(false)}
+                />
             )}
             <button
                 className="replay-panel-close"

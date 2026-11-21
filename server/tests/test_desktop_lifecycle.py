@@ -5,7 +5,6 @@ import json
 import os
 import threading
 from io import BytesIO
-from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException, UploadFile
@@ -505,17 +504,16 @@ def test_project_teardown(dss, tmp_path, monkeypatch, backup_fails):
 
         gate = WorkerGate()
 
-        def integrity(fix, post):
+        def integrity(head, post, cancel):
             gate.wait()
-            return {"total": 0, "mismatches": 0, "log_path": str(tmp_path / "log")}
+            return {"total": 0, "problems": [], "proposal": None}
 
         history = dss.change_history_service("p")
-        monkeypatch.setattr(history, "_run_integrity", integrity)
-        monkeypatch.setattr(
-            routes, "QDesktopServices", SimpleNamespace(openUrl=lambda _: None)
-        )
+        monkeypatch.setattr(history, "_run_check", integrity)
         changes = await routes.project_changes_stream("p")
-        progress = routes._start_integrity_run("p", False)
+        progress = routes._start_integrity_run(
+            "p", lambda service, post: service.start_check([], post)
+        )
         streams = [
             asyncio.create_task(anext(response.body_iterator))
             for response in (changes, progress)
