@@ -13,11 +13,12 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from sivkit.libs import command as commands
 from sivkit.libs.command import Command
-from sivkit.libs.model import dump_to_dict
+from sivkit.libs.model import dump_to_dict, get_schema_version
 from sivkit.platform.qt_widgets.qt_event_loop import uninstall
 from sivkit.platform.qt_widgets.qt_main_loop import QtMainLoop
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
+from sivkit.storage.store_sync_service import SCHEMA_VERSION_HEADER
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -137,7 +138,11 @@ def test_project_round_trip(tmp_path, run_on_qt, monkeypatch):
             request = urllib.request.Request(
                 f"http://127.0.0.1:{port}{path}",
                 method=method,
-                headers={**auth_cookie(server), "Content-Type": "application/json"},
+                headers={
+                    **auth_cookie(server),
+                    "Content-Type": "application/json",
+                    SCHEMA_VERSION_HEADER: str(get_schema_version()),
+                },
                 data=None if body is None else json.dumps(body).encode(),
             )
             try:
@@ -218,7 +223,10 @@ def test_project_round_trip(tmp_path, run_on_qt, monkeypatch):
                 note = CardNote(parent_id=page.id)
                 delta = Delta.from_changes([Change.create(note)]).asdict()
                 changes = "/desktop/projects/p/changes"
-                assert await http("POST", changes, {"delta": delta}) == ok
+                status, save_body = await http("POST", changes, {"delta": delta})
+                assert status == 200
+                assert save_body["accepted"] is True
+                assert note.id in save_body["delta"]
                 _, body = await http("GET", "/desktop/projects/p/entities")
                 assert {e["id"] for e in body["entities"]} == {page.id, note.id}
                 assert note.id in canvas.read_text()

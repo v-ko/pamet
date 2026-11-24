@@ -5,15 +5,17 @@ import json
 import os
 import threading
 from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException, UploadFile
 from PySide6.QtWidgets import QApplication
-from sivkit.libs.model import dump_to_dict, load_from_dict
+from sivkit.libs.model import dump_to_dict, get_schema_version, load_from_dict
 from sivkit.storage.change import Change
 from sivkit.storage.commit import Commit
 from sivkit.storage.delta import Delta
 from sivkit.storage.fs import changes as file_changes
+from sivkit.storage.store_sync_service import SCHEMA_VERSION_HEADER
 
 import pamet
 from pamet.model.card_note import CardNote
@@ -248,17 +250,42 @@ def test_media_drains_after_cancelled_request(dss, tmp_path, monkeypatch):
     run(check())
 
 
+def _schema_request(version: int | str | None = None):
+    if version is None:
+        headers = {SCHEMA_VERSION_HEADER: str(get_schema_version())}
+    elif version == "":
+        headers = {}
+    else:
+        headers = {SCHEMA_VERSION_HEADER: str(version)}
+    return SimpleNamespace(headers=headers)
+
+
 def test_save_validation_and_conflicts(dss, tmp_path):
-    async def save(*changes):
+    async def save(*changes, request=None):
         return await routes.apply_changes(
-            "p", {"delta": Delta.from_changes(changes).asdict()}
+            "p",
+            request or _schema_request(),
+            {"delta": Delta.from_changes(changes).asdict()},
         )
 
     async def check():
         await dss.load_project("p", tmp_path)
-        store = dss.project_folder_manager("p").store
+        pfm = dss.project_folder_manager("p")
+        store = pfm.store
         page = Page(path="page.canvas.html")
-        await save(Change.create(page))
+
+        # Missing or mismatched schema version header returns 426.
+        for bad_req in (_schema_request(""), _schema_request(get_schema_version() + 1)):
+            with pytest.raises(HTTPException) as error:
+                await save(Change.create(page), request=bad_req)
+            assert error.value.status_code == 426
+            with pytest.raises(HTTPException) as error:
+                await routes.find_entities("p", bad_req)
+            assert error.value.status_code == 426
+
+        result = await save(Change.create(page))
+        assert result["accepted"] is True
+        assert page.id in result["delta"]
         original = (tmp_path / page.path).read_bytes()
         invalid = [
             [Page(path=f"{name}.canvas.html")]
@@ -273,6 +300,8 @@ def test_save_validation_and_conflicts(dss, tmp_path):
                     Change.update(page, edited), *(Change.create(p) for p in pages)
                 )
             assert error.value.status_code == 400
+            assert error.value.detail["accepted"] is False
+            assert error.value.detail["code"] == "rejected"
             assert store.find_one(id=page.id).modified == page.modified
             assert all(store.find_one(id=p.id) is None for p in pages)
             assert (tmp_path / page.path).read_bytes() == original
@@ -287,32 +316,41 @@ def test_save_validation_and_conflicts(dss, tmp_path):
             current = store.find_one(id=page.id)
             edited = current.copy()
             edited.modified = filename
+            pfm.backup_service._changed_page_ids.clear()
             with pytest.raises(HTTPException) as error:
                 await save(Change.create(refused), Change.update(current, edited))
             assert error.value.status_code == status
-            assert error.value.detail["reported"] is True
+            assert error.value.detail["accepted"] is False
+            assert error.value.detail["code"] == "file_save_error"
+            assert "reported" not in error.value.detail
             failed_state = dss.config_store.find_one(
                 id=ProjectStorageState.id_for_project("p")
             )
             assert list(failed_state.filesystem["errors"]) == [refused.id]
             assert foreign.read_bytes() == b"not a Pamet page"
-            assert store.find_one(id=refused.id) is not None
+            # PFM.store rolled back on FileSaveError; only the clean write is marked for backup.
+            assert store.find_one(id=refused.id) is None
+            assert store.find_one(id=page.id).modified == current.modified
+            assert pfm.backup_service._changed_page_ids == {page.id}
             assert (
                 read_canvas_file(tmp_path / page.path, tmp_path)[page.id].modified
                 == filename
             )
-            # Another edit must still refuse the foreign target, not overwrite it.
-            retry = refused.copy()
-            retry.modified = "retry"
+            # Retrying with the same colliding path still refuses to overwrite foreign.
             with pytest.raises(HTTPException):
-                await save(Change.update(refused, retry))
+                await save(Change.create(refused))
             assert foreign.read_bytes() == b"not a Pamet page"
-            await save(Change.delete(store.find_one(id=refused.id)))
+            # Fixing the path succeeds and clears the page's filesystem error.
+            fixed = refused.copy()
+            fixed.path = "fixed.canvas.html"
+            ok_result = await save(Change.create(fixed))
+            assert ok_result["accepted"] is True
             assert (await routes.get_status())["projects"]["p"]["filesystem"][
                 "errors"
             ] == {}
             # Publication takes a snapshot, rather than sharing the mutable runtime dict.
             assert list(failed_state.filesystem["errors"]) == [refused.id]
+            await save(Change.delete(store.find_one(id=fixed.id)))
             assert foreign.exists()
             foreign.unlink()
 
@@ -328,12 +366,15 @@ def test_save_validation_and_conflicts(dss, tmp_path):
 def test_save_moves_swaps_and_partial_failures(dss, tmp_path, monkeypatch):
     async def save(*changes):
         return await routes.apply_changes(
-            "p", {"delta": Delta.from_changes(changes).asdict()}
+            "p",
+            _schema_request(),
+            {"delta": Delta.from_changes(changes).asdict()},
         )
 
     async def check():
         await dss.load_project("p", tmp_path)
-        store = dss.project_folder_manager("p").store
+        pfm = dss.project_folder_manager("p")
+        store = pfm.store
         first, second = Page(path="first.canvas.html"), Page(path="second.canvas.html")
         await save(Change.create(first), Change.create(second))
         moved = first.copy()
@@ -367,6 +408,7 @@ def test_save_moves_swaps_and_partial_failures(dss, tmp_path, monkeypatch):
                     raise OSError("write denied")
                 return original(path, *args, **kwargs)
 
+            pfm.backup_service._changed_page_ids.clear()
             with monkeypatch.context() as patch:
                 patch.setattr(file_changes, function, fail)
                 with pytest.raises(HTTPException) as error:
@@ -374,7 +416,12 @@ def test_save_moves_swaps_and_partial_failures(dss, tmp_path, monkeypatch):
                         Change.update(current, renamed), Change.update(other, edited)
                     )
                 assert error.value.status_code == 500
-            assert store.find_one(id=first.id).path == renamed.path
+                assert error.value.detail["accepted"] is False
+                assert error.value.detail["code"] == "file_save_error"
+            # Store rolled back; backups only marked for the page that wrote cleanly.
+            assert store.find_one(id=first.id).path == current.path
+            assert store.find_one(id=second.id).modified == other.modified
+            assert pfm.backup_service._changed_page_ids == {second.id}
             assert list(
                 (await routes.get_status())["projects"]["p"]["filesystem"]["errors"]
             ) == [first.id]
@@ -385,9 +432,10 @@ def test_save_moves_swaps_and_partial_failures(dss, tmp_path, monkeypatch):
             assert (tmp_path / current.path).exists()
             assert (tmp_path / renamed.path).exists() == after_publish
 
+            # Retry from the rolled-back store state succeeds and clears the error.
             retry = renamed.copy()
             retry.modified = f"retry-{after_publish}"
-            await save(Change.update(renamed, retry))
+            await save(Change.update(current, retry))
             assert (await routes.get_status())["projects"]["p"]["filesystem"][
                 "errors"
             ] == {}

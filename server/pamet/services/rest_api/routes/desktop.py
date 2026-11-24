@@ -23,7 +23,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, StreamingResponse
 from sivkit.libs.command import get_command
-from sivkit.libs.model import dump_to_dict
+from sivkit.libs.model import dump_to_dict, get_schema_version
 from sivkit.storage.commit import Commit, CommitMetadata
 from sivkit.storage.commit_graph import BranchMetadata
 from sivkit.storage.fs.names import UnsafeName
@@ -617,13 +617,44 @@ async def project_changes_stream(project_id: str):
     )
 
 
+def _check_schema_version(header_value: str | None) -> None:
+    local_version = get_schema_version()
+    if header_value is None:
+        exc = SchemaVersionMismatchError(
+            local_version, -1, f"Missing {SCHEMA_VERSION_HEADER} header"
+        )
+    else:
+        try:
+            remote_version = int(header_value)
+        except ValueError:
+            exc = SchemaVersionMismatchError(
+                local_version,
+                -1,
+                f"Invalid {SCHEMA_VERSION_HEADER} header: {header_value!r}",
+            )
+        else:
+            if remote_version == local_version:
+                return
+            exc = SchemaVersionMismatchError(local_version, remote_version)
+    raise HTTPException(
+        status_code=426,
+        detail={
+            "local_version": exc.local_version,
+            "remote_version": exc.remote_version,
+            "message": str(exc),
+        },
+    ) from exc
+
+
 @desktop_router.get(
     "/desktop/projects/{project_id}/entities",
     dependencies=[Depends(require_desktop_auth)],
 )
-async def find_entities(project_id: str):
+async def find_entities(project_id: str, request: Request):
+    _check_schema_version(request.headers.get(SCHEMA_VERSION_HEADER))
     runtime = _project_runtime(project_id)
-    entities = [dump_to_dict(e) for e in runtime.store.find()]
+    async with runtime.mutation_lock:
+        entities = [dump_to_dict(e) for e in runtime.store.find()]
     return {"entities": entities}
 
 
@@ -631,15 +662,23 @@ async def find_entities(project_id: str):
     "/desktop/projects/{project_id}/changes",
     dependencies=[Depends(require_desktop_auth)],
 )
-async def apply_changes(project_id: str, payload: dict = Body(...)):
+async def apply_changes(project_id: str, request: Request, payload: dict = Body(...)):
     _validate_id(project_id, "project_id")
+    _check_schema_version(request.headers.get(SCHEMA_VERSION_HEADER))
     delta_data = payload.get("delta")
     if not delta_data or not isinstance(delta_data, dict):
         raise HTTPException(
-            status_code=400, detail="'delta' must be a non-empty object"
+            status_code=400,
+            detail={
+                "accepted": False,
+                "code": "rejected",
+                "message": "'delta' must be a non-empty object",
+            },
         )
     try:
-        await pamet.desktop_storage_service().save_changes(project_id, delta_data)
+        applied = await pamet.desktop_storage_service().save_changes(
+            project_id, delta_data
+        )
     except FileSaveError as exc:
         status = (
             409
@@ -649,18 +688,45 @@ async def apply_changes(project_id: str, payload: dict = Body(...)):
         raise HTTPException(
             status_code=status,
             detail={
+                "accepted": False,
+                "code": "file_save_error",
                 "message": str(exc),
-                "reported": True,
             },
         ) from exc
-    except (SaveRejected, UnsafeName, UnsafePath) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (
+        SaveRejected,
+        UnsafeName,
+        UnsafePath,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "accepted": False,
+                "code": "rejected",
+                "message": str(exc),
+            },
+        ) from exc
     except Conflict as exc:
         raise HTTPException(
-            status_code=409, detail=f"A file on disk is in the way: {exc.path}"
+            status_code=409,
+            detail={
+                "accepted": False,
+                "code": "rejected",
+                "message": f"A file on disk is in the way: {exc.path}",
+            },
         ) from exc
     except StorageClosingError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "accepted": False,
+                "code": "rejected",
+                "message": str(exc),
+            },
+        ) from exc
     except ProjectNotLoadedError as exc:
         raise HTTPException(
             status_code=412,
@@ -668,16 +734,12 @@ async def apply_changes(project_id: str, payload: dict = Body(...)):
         ) from exc
     except OSError as exc:
         log.error("Failed to save changes to %s: %s", project_id, exc)
-        raise HTTPException(status_code=500, detail=f"Save failed: {exc}") from exc
-    finally:
-        sync = pamet.desktop_storage_service().config_sync_service
-        if sync.running and sync.last_push_future is not None:
-            try:
-                await asyncio.shield(sync.last_push_future)
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    raise
-                raise HTTPException(
-                    status_code=503, detail="Backend state connection closed"
-                )
-    return {"ok": True}
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "accepted": False,
+                "code": "file_save_error",
+                "message": f"Save failed: {exc}",
+            },
+        ) from exc
+    return {"accepted": True, "delta": applied.asdict()}

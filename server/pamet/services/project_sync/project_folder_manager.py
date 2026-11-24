@@ -225,11 +225,13 @@ class ProjectFolderManager:
 
     # -- Saving edits (user edits → filesystem) --------------------------------
 
-    async def save(self, delta_data: dict[str, Any]) -> None:
+    async def save(self, delta_data: dict[str, Any]) -> Delta:
         """Check, apply and write a wire-format delta, one save at a time.
 
-        A rejected delta changes nothing. After a failed write the change
-        stays in the store and the first error is raised.
+        A rejected delta changes nothing. On a failed write, the in-memory
+        store is rolled back, disk_index reflects what actually landed on disk,
+        backups are marked only for pages that wrote cleanly, and the first
+        error is raised.
         """
         async with self.mutation_lock:
             self.state["saving"] = True
@@ -238,47 +240,59 @@ class ProjectFolderManager:
                 delta = Delta.from_data(delta_data)
                 self._assert_valid_page_paths(delta)
                 applied = self.store.apply_delta(delta)
-                deletes, writes = self._serialize_changes(applied)
-                delete_owners = {
-                    rel: entry.ids[0]
-                    for rel, entry in self.disk_index.items()
-                    if entry.role == "owner" and entry.ids
-                }
-                deleted, written = await write_changes(
-                    self.repo_root, deletes, [change for change, _ in writes]
-                )
-                results: list[tuple[ApplyResult, tuple[str, ...]]]
-                results = [(result, ()) for result in deleted]
-                results += [(result, ids) for result, (_, ids) in zip(written, writes)]
-                self._update_disk_index(results)
-                for result, ids in results:
-                    page_id = ids[0] if ids else delete_owners.get(result.change.rel)
-                    if page_id is None:
-                        continue
-                    if result.error is None:
-                        self.state["errors"].pop(page_id, None)
-                    else:
-                        self.state["errors"][page_id] = {
-                            "id": page_id,
-                            "path": target(result.change),
-                            "message": str(result.error),
-                        }
-                # Removing an unsaved page resolves its error without deleting a foreign file.
-                for change in applied.changes():
-                    if (
-                        change.is_delete()
-                        and change.reverse_component.get("type_name") == "Page"
-                    ):
-                        if change.entity_id not in delete_owners.values():
-                            self.state["errors"].pop(change.entity_id, None)
-                if writes:
-                    self.backup_service.mark_pages_changed(
-                        {ids[0] for _, ids in writes}
+                try:
+                    deletes, writes = self._serialize_changes(applied)
+                    delete_owners = {
+                        rel: entry.ids[0]
+                        for rel, entry in self.disk_index.items()
+                        if entry.role == "owner" and entry.ids
+                    }
+                    deleted, written = await write_changes(
+                        self.repo_root, deletes, [change for change, _ in writes]
                     )
-                log.info("Saved %d pages, deleted %d", len(writes), len(deletes))
-                error = next((r.error for r, _ in results if r.error), None)
-                if error is not None:
-                    raise FileSaveError(error) from error
+                    results: list[tuple[ApplyResult, tuple[str, ...]]]
+                    results = [(result, ()) for result in deleted]
+                    results += [
+                        (result, ids) for result, (_, ids) in zip(written, writes)
+                    ]
+                    self._update_disk_index(results)
+                    for result, ids in results:
+                        page_id = (
+                            ids[0] if ids else delete_owners.get(result.change.rel)
+                        )
+                        if page_id is None:
+                            continue
+                        if result.error is None:
+                            self.state["errors"].pop(page_id, None)
+                        else:
+                            self.state["errors"][page_id] = {
+                                "id": page_id,
+                                "path": target(result.change),
+                                "message": str(result.error),
+                            }
+                    succeeded_page_ids = {
+                        ids[0]
+                        for result, (_, ids) in zip(written, writes)
+                        if result.error is None and ids
+                    }
+                    if succeeded_page_ids:
+                        self.backup_service.mark_pages_changed(succeeded_page_ids)
+                    log.info("Saved %d pages, deleted %d", len(writes), len(deletes))
+                    error = next((r.error for r, _ in results if r.error), None)
+                    if error is not None:
+                        raise FileSaveError(error) from error
+                    # Removing an unsaved page resolves its error without deleting a foreign file.
+                    for change in applied.changes():
+                        if (
+                            change.is_delete()
+                            and change.reverse_component.get("type_name") == "Page"
+                        ):
+                            if change.entity_id not in delete_owners.values():
+                                self.state["errors"].pop(change.entity_id, None)
+                    return applied
+                except BaseException:
+                    self.store.apply_delta(applied.reversed())
+                    raise
             finally:
                 self.state["saving"] = False
                 self.notify_state_changed()

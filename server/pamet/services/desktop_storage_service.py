@@ -402,11 +402,11 @@ class DesktopStorageService:
         assert pfm is not None
         return pfm
 
-    async def save_changes(self, project_id: str, delta_data: dict) -> None:
+    async def save_changes(self, project_id: str, delta_data: dict) -> Delta:
         """Save a delta. Once admitted, the save finishes before the project unloads."""
         project = self._require_open_project(project_id)
         assert project.pfm is not None
-        await self._run_mutation(project, project.pfm.save(delta_data))
+        return await self._run_mutation(project, project.pfm.save(delta_data))
 
     async def add_file(self, project_id: str, rel: str, data: bytes) -> str:
         project = self._require_open_project(project_id)
