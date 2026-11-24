@@ -88,13 +88,19 @@ export class AppViewState {
 
   get storageErrors(): string[] {
     const project = this.currentStorageProject;
+    const historyState = this.storageState.service.addonStates.HistoryAddon as
+      | { problem?: { message: string } | null }
+      | undefined;
+    const historyProblem = historyState?.problem
+      ? `History problem: ${historyState.problem.message}. Open the history panel and click History problem.`
+      : null;
     return [
       ...(this.storageState.backendConnected === false ? ['Backend state connection lost; reload to reconnect.'] : []),
       ...this.storageState.service.errors.map(error => error.message),
       ...Object.values(this.storageState.backend?.config_errors ?? {}),
       ...Object.values(project?.filesystem?.errors ?? {}).map(error => `${error.path}: ${error.message}`),
       ...Object.values(project?.filesystem?.problems ?? {}).map(problem => `${problem.path}: ${problem.reason}`),
-      ...[project?.backup?.error, this.storageState.saveError]
+      ...[project?.backup?.error, this.storageState.saveError, historyProblem]
         .filter((message): message is string => !!message),
     ];
   }

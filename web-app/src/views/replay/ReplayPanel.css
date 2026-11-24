@@ -111,61 +111,25 @@
     background: var(--color-bg-subtle-hover, rgba(0, 0, 0, 0.06));
 }
 
-/* ── Integrity section ── */
-.replay-panel-integrity {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    flex: 0 1 32rem;
-    min-width: 0;
-    gap: var(--space-2, 8px);
-    padding: var(--space-1, 4px) var(--space-2, 8px);
+/* ── Diagnostics button ── */
+.replay-panel-diag-btn {
+    gap: 6px;
+    padding: 0 12px;
     border-left: 1px solid var(--color-light-border);
+    border-right: none;
 }
 
-.integrity-error,
-.integrity-hint {
-    width: 100%;
-    overflow-wrap: anywhere;
-    font-size: var(--type-sm, 12px);
+.replay-panel-diag-btn.problem {
+    background: #d32f2f;
+    color: #fff;
+    font-weight: 700;
 }
 
-.integrity-label {
-    font-size: var(--type-sm, 12px);
-    font-weight: 600;
-    color: #d32f2f;
-    white-space: nowrap;
+.replay-panel-diag-btn.problem:hover {
+    background: #b71c1c;
 }
 
-.integrity-buttons {
-    display: flex;
-    gap: 2px;
-}
-
-.integrity-progress {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--type-xs, 11px);
-}
-
-.integrity-progress progress {
-    width: 80px;
+.replay-panel-diag-btn.busy progress {
+    width: 60px;
     height: 6px;
-}
-
-.integrity-result {
-    font-size: var(--type-xs, 11px);
-    white-space: nowrap;
-    max-width: 300px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.integrity-result.done {
-    color: var(--color-text);
-}
-
-.integrity-result.error {
-    color: #d32f2f;
 }

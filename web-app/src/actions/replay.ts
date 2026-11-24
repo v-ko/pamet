@@ -102,6 +102,11 @@ class ReplayActions {
         state.indexLoadError = message;
     }
 
+    @action
+    setDiagnosticsOpen(state: ReplayPanelViewState, open: boolean) {
+        state.diagnosticsOpen = open;
+    }
+
     @action({ issuer: 'service' })
     hideHistoryPage(appViewState: AppViewState) {
         appViewState.historyPageViewState = null;

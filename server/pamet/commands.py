@@ -54,3 +54,11 @@ def open_backups_folder(project_id: str):
     backup_folder = pfm.backup_service.backup_folder
     backup_folder.mkdir(parents=True, exist_ok=True)
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(backup_folder)))
+
+
+@command(title="Open history folder")
+def open_history_folder(project_id: str):
+    dss = pamet.desktop_storage_service()
+    history_folder = dss.change_history_service(project_id).db_path.parent
+    history_folder.mkdir(parents=True, exist_ok=True)
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(history_folder)))

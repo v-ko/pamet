@@ -41,6 +41,9 @@ export class ReplayPanelViewState {
     /** Why the last index build failed, or null. */
     indexLoadError: string | null = null;
 
+    /** Whether the history diagnostics modal is open. */
+    diagnosticsOpen: boolean = false;
+
     constructor() {
         makeObservable(this, {
             rangeStart: observable,
@@ -52,6 +55,7 @@ export class ReplayPanelViewState {
             playing: observable,
             intervalMs: observable,
             indexLoadError: observable,
+            diagnosticsOpen: observable,
         });
     }
 

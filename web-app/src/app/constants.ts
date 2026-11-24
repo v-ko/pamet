@@ -125,8 +125,10 @@ export enum PametTabIndex {
     // Project Properties Dialog tab indices
     ProjectPropertiesDialog_TitleInput = 60,
     ProjectPropertiesDialog_BackupsCheckbox = 61,
-    ProjectPropertiesDialog_Delete = 62,
-    ProjectPropertiesDialog_Save = 63,
+    ProjectPropertiesDialog_HistoryCheckbox = 62,
+    ProjectPropertiesDialog_OpenHistoryFolder = 63,
+    ProjectPropertiesDialog_Delete = 64,
+    ProjectPropertiesDialog_Save = 65,
 
     // Projects Dialog tab indices
     ProjectsDialog_CreateButton = 70,

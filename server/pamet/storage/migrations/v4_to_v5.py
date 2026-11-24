@@ -375,8 +375,13 @@ def convert_v4_to_v5_element(
             "line_function_name",
             "head_shape",
             "tail_shape",
+            "content",
+            "metadata",
         ):
             element_data.pop(field, None)
+
+        element_data["style"] = style
+        return element_data
 
     element_data["style"] = style
     element_data["content"] = content

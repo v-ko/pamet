@@ -282,6 +282,10 @@ export class PametFacade extends PametStore {
         this._storageService = storageService;
     }
 
+    get historyAvailable(): boolean {
+        return this._historyAvailable;
+    }
+
     setHistoryAvailable(available: boolean) {
         this._historyAvailable = available;
     }

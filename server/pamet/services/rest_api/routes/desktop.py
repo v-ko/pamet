@@ -135,6 +135,7 @@ PUBLIC_COMMAND_NAMES = frozenset(
         "raise_window",
         "grab_screen_snippet",
         "open_backups_folder",
+        "open_history_folder",
     }
 )
 

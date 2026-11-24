@@ -83,6 +83,10 @@ class FullChangeHistoryService:
         self._adapter: SqliteVcsAdapter | None = None
         self._head_commit_id = ""
 
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
     def _start_worker_task(
         self, method: Callable[P, T], *args: P.args, **kwargs: P.kwargs
     ) -> asyncio.Task[T]:

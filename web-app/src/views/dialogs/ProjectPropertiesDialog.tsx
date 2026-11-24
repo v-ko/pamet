@@ -5,6 +5,7 @@ import { deleteProjectAndSwitch } from '@/procedures/app';
 import { getLogger } from 'sivkit/logging';
 import { PametTabIndex } from '@/app/constants';
 import { PaletteEditor } from '@/views/dialogs/PaletteEditor';
+import { isDesktopApiAvailable, openDesktopHistoryFolder } from '@/views/replay/HistoryDiagnosticsModal';
 import "@/views/dialogs/Dialog.css";
 
 let log = getLogger("ProjectPropertiesDialog");
@@ -18,6 +19,7 @@ export function ProjectPropertiesDialog({ project, onClose }: ProjectPropertiesD
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [title, setTitle] = useState(project.title);
   const [backupsEnabled, setBackupsEnabled] = useState(project.backups_enabled);
+  const [recordAllChanges, setRecordAllChanges] = useState(project.record_all_changes);
   const [titleError, setTitleError] = useState<string | null>(null);
   const paletteRef = useRef(project.canvas_palette);
   const trackedProjects = pamet.appViewState.trackedProjects;
@@ -112,6 +114,41 @@ export function ProjectPropertiesDialog({ project, onClose }: ProjectPropertiesD
           Backups enabled
         </label>
 
+        {pamet.historyAvailable && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <label
+                style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}
+                title="When enabled, every change is recorded for full project history replay."
+              >
+                <input
+                  type="checkbox"
+                  checked={recordAllChanges}
+                  onChange={e => setRecordAllChanges(e.target.checked)}
+                  tabIndex={PametTabIndex.ProjectPropertiesDialog_HistoryCheckbox}
+                />
+                Keep full history
+              </label>
+              {isDesktopApiAvailable() && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => openDesktopHistoryFolder(project.id)}
+                  title="Opens the .pamet folder holding change-history.db. Delete the database only while Pamet is closed."
+                  tabIndex={PametTabIndex.ProjectPropertiesDialog_OpenHistoryFolder}
+                >
+                  Open history folder
+                </button>
+              )}
+            </div>
+            {isDesktopApiAvailable() && (
+              <small style={{ color: 'var(--color-text-muted, #666)' }}>
+                Delete change-history.db only while Pamet is closed.
+              </small>
+            )}
+          </div>
+        )}
+
         <PaletteEditor
           initialPalette={project.canvas_palette}
           onPaletteChange={(palette) => { paletteRef.current = palette; }}
@@ -134,6 +171,7 @@ export function ProjectPropertiesDialog({ project, onClose }: ProjectPropertiesD
                 ...project,
                 title: title.trim(),
                 backups_enabled: backupsEnabled,
+                record_all_changes: recordAllChanges,
                 canvas_palette: paletteRef.current,
               };
               try {
