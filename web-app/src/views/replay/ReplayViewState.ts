@@ -5,17 +5,6 @@ export interface CommitMarker {
     timestamp: number;
 }
 
-export type IntegrityOpStatus = "idle" | "running" | "done" | "error";
-
-export interface IntegrityOpState {
-    status: IntegrityOpStatus;
-    progressIndex: number;
-    progressTotal: number;
-    resultSummary: string | null;
-    /** A fix proposed by Check All. The user reviews it before it is applied. */
-    proposal?: any | null;
-}
-
 const MIN_RANGE_SPAN_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 /**
@@ -49,13 +38,8 @@ export class ReplayPanelViewState {
     /** Delay between animation steps in ms. */
     intervalMs: number = 300;
 
-    /** State of the current integrity operation (locate/check/repair). */
-    integrityOp: IntegrityOpState = {
-        status: "idle",
-        progressIndex: 0,
-        progressTotal: 0,
-        resultSummary: null,
-    };
+    /** Why the last index build failed, or null. */
+    indexLoadError: string | null = null;
 
     constructor() {
         makeObservable(this, {
@@ -67,7 +51,7 @@ export class ReplayPanelViewState {
             currentMarkerIdx: observable,
             playing: observable,
             intervalMs: observable,
-            integrityOp: observable.ref,
+            indexLoadError: observable,
         });
     }
 

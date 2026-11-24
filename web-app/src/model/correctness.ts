@@ -46,7 +46,7 @@ export function linkUpdatesForPageRename(
                 text: newName,
                 page_ref: { id: pageId, path: newPath },
             },
-        } as any);
+        });
         updates.push({ original: note as CardNote, updated: updated as CardNote });
     }
     return updates;
@@ -67,7 +67,7 @@ export function linkUpdatesForPageDelete(
         const updated = (note as CardNote).copy();
         updated.replace({
             content: { ...updated.content, text: deletedText },
-        } as any);
+        });
         updates.push({ original: note as CardNote, updated: updated as CardNote });
     }
     return updates;
@@ -98,7 +98,7 @@ export function pageRefCorrectnessUpdates(
             const updated = (note as CardNote).copy();
             updated.replace({
                 content: { ...updated.content, text: deletedLinkText(currentText) },
-            } as any);
+            });
             updates.push({ original: note as CardNote, updated });
         } else {
             // Target page exists — fix stale name/path
@@ -114,7 +114,7 @@ export function pageRefCorrectnessUpdates(
                     text: expectedName,
                     page_ref: { id: ref.id, path: expectedPath },
                 },
-            } as any);
+            });
             updates.push({ original: note as CardNote, updated });
         }
     }

@@ -7,11 +7,12 @@ import { StorageService } from 'sivkit/storage/management/StorageService';
 import { IndexedDBVcsAdapter } from 'sivkit/storage/repository/IndexedDBVcsAdapter';
 import { clearInMemoryAdapterInstances } from 'sivkit/storage/repository/Repository';
 import { clearChannels } from 'sivkit/registries/Channel';
-import type { CommitData } from 'sivkit/storage/version-control/Commit';
+import { Commit, type CommitData } from 'sivkit/storage/version-control/Commit';
 import { buildHashTree, updateHashTree, type HashTree } from 'sivkit/storage/version-control/HashTree';
 import { DummyPage } from 'sivkit/storage/test-utils';
 import { createId } from 'sivkit/util/base';
-import { HistoryAddon, historyAddonDescriptor } from '@/storage/HistoryAddon';
+import { HistoryAddon, historyAddonDescriptor, type DiagnosticStage } from '@/storage/HistoryAddon';
+import type { HistoryRepo } from '@/storage/HistoryRepo';
 import { DesktopStorageAddon } from '@/storage/DesktopStorageAddon';
 
 // FIFO exclusive locks, including the history writer's nonblocking acquisition.
@@ -69,26 +70,28 @@ afterEach(() => {
     clearInMemoryAdapterInstances();
 });
 
-test('HistoryAddon seeds history, copies commits and patches edits missed while disabled', async () => {
+test('HistoryAddon checks history at startup, copies commits and patches edits missed while disabled', async () => {
     const headStore = new InMemoryStore();
-    headStore.insertOne(page('first'));
+    const first = page('first');
+    headStore.insertOne(first);
     const repo: { headStore: InMemoryStore, hashTree: HashTree } = {
         headStore, hashTree: await buildHashTree(headStore),
     };
     const reportError = jest.fn();
+    const publishAddonState = jest.fn();
     const psm = {
         config: { projectId: 'p1' },
         onDeviceRepo: repo,
-        parentStorageService: { reportError },
+        parentStorageService: { reportError, publishAddonState },
     } as unknown as ProjectStorageManager;
-    const addon = new HistoryAddon(psm, { check: 'local', vcsAdapter: 'InMemory' });
+    const addon = new HistoryAddon(psm, { adapter: 'InMemory' });
+    const historyRepo: HistoryRepo = addon['_repo'];
     const history = async () => {
-        const adapter = addon['_adapter']!;
-        const ids = (await adapter.getCommitGraph()).branchCommits('main').map(c => c.id);
-        return await adapter.getCommits(ids);
+        const ids = (await historyRepo.getCommitGraph()).branchCommits('main').map(c => c.id);
+        return await historyRepo.getCommits(ids);
     };
     const idle = () => waitFor(() =>
-        addon.state === 'recording' && addon['_wakeWorker'] !== null && addon['_queue'].length === 0
+        addon.state.recording === 'recording' && addon['_wakeWorker'] !== null && addon['_queue'].length === 0
     );
 
     // Advance the project as a normal save would, then return its commit.
@@ -101,12 +104,13 @@ test('HistoryAddon seeds history, copies commits and patches edits missed while 
         };
     }
 
-    // Empty history: patched to the main state
+    // Empty history, different hash: a clean replay gives one History patch.
     addon.onMessage({ type: 'setEnabled', enabled: true });
     await idle();
     let commits = await history();
     expect(commits.map(c => c.message)).toEqual(['History patch']);
     expect(commits[0].snapshotHash).toBe(repo.hashTree.rootHash());
+    expect(publishAddonState).toHaveBeenLastCalledWith('p1', 'HistoryAddon', addon.state);
 
     // Copy a saved commit onto the history chain, leaving its original parent alone.
     const saved = await commit('second');
@@ -117,11 +121,18 @@ test('HistoryAddon seeds history, copies commits and patches edits missed while 
     expect(commits[1].data()).toEqual({ ...saved, parent_id: commits[0].id });
     expect(saved.parent_id).toBe('main-parent');
 
+    // Same hash on a re-enable: no replay and no patch.
+    const reads = jest.spyOn(historyRepo, 'getCommits');
+    addon.onMessage({ type: 'setEnabled', enabled: false });
+    addon.onMessage({ type: 'setEnabled', enabled: true });
+    await idle();
+    expect(reads).not.toHaveBeenCalled();
+    expect(await history()).toHaveLength(2);
+
     // An edit made while disabled is recovered as a patch on re-enable.
     addon.onMessage({ type: 'setEnabled', enabled: false });
     const missed = await commit('missed');
     addon.onCommitted(missed);
-    expect(await history()).toHaveLength(2);
     addon.onMessage({ type: 'setEnabled', enabled: true });
     await idle();
     commits = await history();
@@ -130,26 +141,45 @@ test('HistoryAddon seeds history, copies commits and patches edits missed while 
     expect(Object.keys(commits[2].deltaData)).toEqual(Object.keys(missed.delta_data));
     expect(commits[2].snapshotHash).toBe(repo.hashTree.rootHash());
 
-    // A disable racing an enable leaves recording off: during a drain and during the check.
+    // A disable during the check leaves recording off. The check patches the edit in; its commit isn't copied.
     addon.onMessage({ type: 'setEnabled', enabled: false });
-    addon.onMessage({ type: 'setEnabled', enabled: true });
-    await addon.onMessage({ type: 'setEnabled', enabled: false });
-    expect(addon['_worker']).toBeNull();
     const checked = signal();
-    const reconcile = addon['_verifyAndReconcileLocal'].bind(addon);
-    jest.spyOn(addon as any, '_verifyAndReconcileLocal')
-        .mockImplementation(async () => { await checked.promise; return reconcile(); });
+    const readGraph = historyRepo.getCommitGraph.bind(historyRepo);
+    jest.spyOn(historyRepo, 'getCommitGraph')
+        .mockImplementationOnce(async () => { await checked.promise; return readGraph(); });
     addon.onMessage({ type: 'setEnabled', enabled: true });
-    await waitFor(() => addon.state === 'checking');
-    const disabling = addon.onMessage({ type: 'setEnabled', enabled: false });
+    await waitFor(() => addon.state.recording === 'checking');
+    addon.onMessage({ type: 'setEnabled', enabled: false });
     addon.onCommitted(await commit('ignored'));
     checked.resolve();
-    await disabling;
-    expect(addon['_worker']).toBeNull();
-    // The check already running patches the edit in; its commit isn't copied.
+    await waitFor(() => addon['_worker'] === null);
+    expect(addon.state.recording).toBe('off');
     expect((await history()).map(c => c.message)).toEqual([
         'History patch', 'second', 'History patch', 'History patch',
     ]);
+
+    // A failed replay: the problem is set and nothing is recorded.
+    const head = (await history()).at(-1)!;
+    await historyRepo.append([new Commit({
+        id: createId(), parent_id: head.id, message: 'duplicate create', timestamp: 0,
+        snapshot_hash: head.snapshotHash, delta_data: Delta.fromChanges([Change.create(first)]).data,
+    })]);
+    await commit('after break');
+    addon.onMessage({ type: 'setEnabled', enabled: true });
+    await waitFor(() => addon['_worker'] === null);
+    expect(addon.state).toMatchObject({ recording: 'off', problem: { source: 'startup' } });
+    expect(await history()).toHaveLength(5);
+
+    // The diagnostic proposes a fix. Applying it clears the problem and recording starts again.
+    addon.onMessage({ type: 'runDiagnostic' });
+    await waitFor(() => addon.state.diagnostic.kind === 'finished');
+    const diagnostic = addon.state.diagnostic as Extract<DiagnosticStage, { kind: 'finished' }>;
+    expect(diagnostic.problems.map(p => p.type)).toEqual(['replay_error']);
+    addon.onMessage({ type: 'applyFix', proposal: diagnostic.proposal! });
+    await idle();
+    expect(addon.state).toMatchObject({ problem: null, fix: { kind: 'applied' } });
+    commits = await history();
+    expect(commits.at(-1)!.snapshotHash).toBe(repo.hashTree.rootHash());
     expect(reportError).not.toHaveBeenCalled();
 
     await addon.onProjectUnloading();
@@ -170,8 +200,9 @@ test('desktop history drains an accepted append before the bridge disconnects', 
             order.push(init!.method === 'DELETE' ? 'bridge closed' : 'bridge opened');
         } else if (path.endsWith('/entities')) {
             return new Response(JSON.stringify({ entities: [] }));
-        } else if (path.endsWith('/history/check')) {
-            return new Response(JSON.stringify({ head_id: '', mismatches: 0 }));
+        } else if (path.includes('/history/commit-graph')) {
+            // Empty history and an empty project have the same hash: no patch.
+            return new Response(JSON.stringify({ branches: [], commits: [] }));
         } else if (path.endsWith('/history/commits')) {
             copied = JSON.parse(init!.body as string).commits;
             appending.resolve();
@@ -193,12 +224,12 @@ test('desktop history drains an accepted append before the bridge disconnects', 
     let addon!: HistoryAddon;
     const service = new StorageService([
         { name: 'DesktopStorageAddon', create: psm => new DesktopStorageAddon(psm) },
-        { name: 'HistoryAddon', create: psm => (addon = new HistoryAddon(psm, { check: 'backend' })) },
+        { name: 'HistoryAddon', create: psm => (addon = new HistoryAddon(psm, { adapter: 'desktop' })) },
     ]);
     try {
         await service.loadProject(config.projectId, config, 'file:///test-project');
         await service.sendToAddon(config.projectId, 'HistoryAddon', { type: 'setEnabled', enabled: true });
-        await waitFor(() => addon.state === 'recording' && addon['_wakeWorker'] !== null);
+        await waitFor(() => addon.state.recording === 'recording' && addon['_wakeWorker'] !== null);
         const saved = await service.commit(config.projectId, Delta.fromChanges([Change.create(page('saved'))]).data, 'save');
         await appending.promise;
         const unloading = service.unloadProject(config.projectId);
@@ -208,7 +239,7 @@ test('desktop history drains an accepted append before the bridge disconnects', 
         await unloading;
         expect(order).toEqual(['bridge opened', 'history appended', 'bridge closed']);
         expect(copied).toEqual([{ ...saved.commit, parent_id: '' }]);
-        expect(addon.state).toBe('off');
+        expect(addon.state.recording).toBe('off');
     } finally {
         finish.resolve();
         await service.unloadProject(config.projectId);
@@ -227,67 +258,66 @@ test('local history erasure targets its IndexedDB store without opening it; back
     const erase = jest.spyOn(IndexedDBVcsAdapter.prototype, 'eraseStorage').mockImplementation(async function () {
         return;
     });
-    const descriptor = historyAddonDescriptor({ check: 'local', vcsAdapter: 'IndexedDB' });
+    const descriptor = historyAddonDescriptor({ adapter: 'IndexedDB' });
     await descriptor.eraseLocalStorage!(config);
     expect(erase).toHaveBeenCalledTimes(1);
     expect(erase.mock.instances[0]).toMatchObject({ _projectId: 'local-lifecycle-history' });
     expect(initialize).not.toHaveBeenCalled();
-    expect(historyAddonDescriptor({ check: 'backend' }).eraseLocalStorage).toBeUndefined();
+    expect(historyAddonDescriptor({ adapter: 'desktop' }).eraseLocalStorage).toBeUndefined();
 });
 
-test('history tolerates a slow check, stops on failure, and can recover or close', async () => {
-    jest.useFakeTimers();
+test('an unreadable desktop history stops recording until the user approves a new history', async () => {
     const headStore = new InMemoryStore();
-    headStore.insertOne(page('working edit'));
     const reportError = jest.fn();
     const psm = {
         config: { projectId: 'p1', domainStore: { args: {
             projectId: 'p1', baseUrl: 'http://desktop.test', auth: { type: 'Bearer', token: 'test' },
         } } },
         onDeviceRepo: { headStore, hashTree: await buildHashTree(headStore) },
-        parentStorageService: { reportError },
+        parentStorageService: { reportError, publishAddonState: jest.fn() },
     } as unknown as ProjectStorageManager;
-    let finish!: (response: Response) => void;
-    let aborted = false;
-    const request = jest.spyOn(globalThis, 'fetch').mockImplementation((_url, init) =>
-        new Promise((resolve, reject) => {
-            finish = resolve;
-            init!.signal!.addEventListener('abort', () => {
-                aborted = true;
-                reject(new Error('aborted'));
-            }, { once: true });
-        }));
-    const addon = new HistoryAddon(psm, { check: 'backend' });
+    let unreadable = true;
+    const requests: string[] = [];
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+        const path = String(url).split('/changes/history/')[1];
+        requests.push(path);
+        if (path === 'start-new') {
+            unreadable = false;
+            return new Response('{}');
+        }
+        if (unreadable) {
+            return new Response(
+                JSON.stringify({ detail: { code: 'history_unreadable', message: 'file is not a database' } }),
+                { status: 422 },
+            );
+        }
+        if (path.startsWith('commit-graph')) return new Response(JSON.stringify({ branches: [], commits: [] }));
+        throw new Error(`Unexpected request ${path}`);
+    });
+    const addon = new HistoryAddon(psm, { adapter: 'desktop' });
     try {
+        // The startup check fails. Recording stays off and nothing is scheduled.
         addon.onMessage({ type: 'setEnabled', enabled: true });
-        await jest.advanceTimersByTimeAsync(30000);
-        expect(request).toHaveBeenCalledTimes(1);
-        expect(addon.state).toBe('checking');
+        await waitFor(() => addon['_worker'] === null);
+        expect(addon.state).toMatchObject({ recording: 'off', problem: { source: 'startup' } });
+        expect(addon['_retryTimer']).toBeNull();
+        expect(requests).toEqual(['commit-graph?branch=main']);
 
-        finish(new Response('History cannot replay a duplicate entity', { status: 409 }));
-        await jest.advanceTimersByTimeAsync(60000);
-        expect(request).toHaveBeenCalledTimes(1);
-        expect(reportError).toHaveBeenCalledTimes(1);
+        // The diagnostic proposes a new, empty history.
+        addon.onMessage({ type: 'runDiagnostic' });
+        await waitFor(() => addon.state.diagnostic.kind === 'finished');
+        const diagnostic = addon.state.diagnostic as Extract<DiagnosticStage, { kind: 'finished' }>;
+        expect(diagnostic.problems.map(p => p.type)).toEqual(['unreadable_db']);
+        expect(diagnostic.proposal).toMatchObject({ newHistory: true });
 
-        // Explicit recovery starts a new check; it is not retried on a timer.
-        addon.onMessage({ type: 'setEnabled', enabled: true });
-        await jest.advanceTimersByTimeAsync(0);
-        finish(new Response(JSON.stringify({ head_id: '', mismatches: 0 })));
-        await jest.advanceTimersByTimeAsync(0);
-        expect(addon.state).toBe('recording');
-
-        // A later pending check cannot prevent project close or restart afterward.
-        await addon.onMessage({ type: 'setEnabled', enabled: false });
-        addon.onMessage({ type: 'setEnabled', enabled: true });
-        await jest.advanceTimersByTimeAsync(0);
-        await addon.onProjectUnloading();
-        await jest.advanceTimersByTimeAsync(60000);
-        expect(aborted).toBe(true);
-        expect(request).toHaveBeenCalledTimes(3);
-        expect(reportError).toHaveBeenCalledTimes(1);
+        // The approved fix starts a new history, and recording starts again.
+        addon.onMessage({ type: 'applyFix', proposal: diagnostic.proposal! });
+        await waitFor(() => addon.state.recording === 'recording');
+        expect(addon.state).toMatchObject({ problem: null, fix: { kind: 'applied' } });
+        expect(requests.filter(path => path === 'start-new')).toHaveLength(1);
+        expect(reportError).not.toHaveBeenCalled();
     } finally {
         await addon.onProjectUnloading();
-        jest.useRealTimers();
     }
 });
 

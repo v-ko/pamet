@@ -13,6 +13,6 @@ registerEntityClasses();
 let storageService = new StorageService([
     { name: 'DesktopStorageAddon', create: (psm) => new DesktopStorageAddon(psm) },
     // Reverse teardown drains history while its desktop bridge is still open.
-    historyAddonDescriptor({ check: 'backend' }),
+    historyAddonDescriptor({ adapter: 'desktop' }),
 ]);
 setupSharedWorker(storageService);

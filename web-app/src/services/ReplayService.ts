@@ -80,10 +80,6 @@ export class ReplayService {
     private _vcsAdapter: RestApiVcsAdapter;
     private _storeStateAtCommitId: string | null = null;
     private _playbackTimer: ReturnType<typeof setTimeout> | null = null;
-    private _baseUrl: string;
-    private _pathPrefix: string;
-    private _auth: RestApiAuthConfig;
-    private _integrityAbort: AbortController | null = null;
 
     /** Expose the project index (null if not yet built). */
     get index(): ProjectReplayIndex | null { return this._index; }
@@ -96,9 +92,6 @@ export class ReplayService {
         auth: RestApiAuthConfig,
     ) {
         this._store = store;
-        this._baseUrl = baseUrl;
-        this._pathPrefix = pathPrefix;
-        this._auth = auth;
         this._vcsAdapter = new RestApiVcsAdapter(pathPrefix, localBranchName, baseUrl, auth);
     }
 
@@ -398,111 +391,5 @@ export class ReplayService {
         }
 
         return index.allCommits[pri[bestIdx]].id;
-    }
-
-    // -----------------------------------------------------------------------
-    // VCS Integrity Operations
-    // -----------------------------------------------------------------------
-
-    /**
-     * Run an integrity operation via SSE. Calls onProgress for each event,
-     * onDone when completed. Returns an abort function.
-     */
-    private _runIntegritySSE(
-        endpoint: string,
-        onProgress: (data: any) => void,
-        onDone: (data: any) => void,
-        onError: (err: string) => void,
-        body?: unknown,
-    ): () => void {
-        const abort = new AbortController();
-        this._integrityAbort = abort;
-
-        const url = `${this._baseUrl}${this._pathPrefix}/${endpoint}`;
-        const headers: Record<string, string> = {
-            Authorization: `Bearer ${this._auth.token}`,
-        };
-        if (body !== undefined) headers["Content-Type"] = "application/json";
-
-        fetch(url, {
-            method: "POST",
-            headers,
-            body: body === undefined ? undefined : JSON.stringify(body),
-            signal: abort.signal,
-        })
-            .then(async (response) => {
-                if (!response.ok) {
-                    onError(`HTTP ${response.status}: ${response.statusText}`);
-                    return;
-                }
-                const reader = response.body?.getReader();
-                if (!reader) {
-                    onError("No response body");
-                    return;
-                }
-                const decoder = new TextDecoder();
-                let buffer = "";
-                let completed = false;
-
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    buffer += decoder.decode(value, { stream: true });
-
-                    // Parse SSE lines
-                    const lines = buffer.split("\n");
-                    buffer = lines.pop() || "";
-                    for (const line of lines) {
-                        if (line.startsWith("data: ")) {
-                            const payload = JSON.parse(line.slice(6));
-                            if (payload.type === "done") {
-                                completed = true;
-                                onDone(payload);
-                            } else if (payload.type === "error") {
-                                completed = true;
-                                onError(payload.message);
-                            } else {
-                                onProgress(payload);
-                            }
-                        }
-                    }
-                }
-                if (!completed) onError('History operation disconnected before completion. Run Check All again.');
-            })
-            .catch((err) => {
-                if (err.name !== "AbortError") {
-                    onError(String(err));
-                }
-            })
-            .finally(() => {
-                this._integrityAbort = null;
-            });
-
-        return () => abort.abort();
-    }
-
-    /** Replay all history and get one proposed fix (linear replay). */
-    checkAllHistory(
-        onProgress: (data: any) => void,
-        onDone: (data: any) => void,
-        onError: (err: string) => void,
-    ): () => void {
-        return this._runIntegritySSE("check-all", onProgress, onDone, onError);
-    }
-
-    /** Apply a fix the user approved. The backend applies it only if a rerun proposes it again. */
-    applyHistoryFix(
-        proposal: unknown,
-        onProgress: (data: any) => void,
-        onDone: (data: any) => void,
-        onError: (err: string) => void,
-    ): () => void {
-        return this._runIntegritySSE("apply-fix", onProgress, onDone, onError, proposal);
-    }
-
-    /** Cancel any running integrity operation. */
-    cancelIntegrityOp(): void {
-        this._integrityAbort?.abort();
-        this._integrityAbort = null;
     }
 }

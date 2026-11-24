@@ -131,6 +131,7 @@ class ConfigFileManager:
                     f"Expected dict in config file {path}, got {type(data).__name__}"
                 )
             data["id"] = entity_id
+            data.setdefault("parent_id", "")
             entity = load_from_dict(data)
             if store.find_one(id=entity.id):
                 store.update_one(entity)

@@ -58,9 +58,11 @@ def read_canvas_file(canvas_path: Path, repo_root: Path) -> dict[str, Entity]:
         notes = page_data.pop("notes", [])
         arrows = page_data.pop("arrows", [])
 
-        # Infer path from file location, strip any serialized path/name
+        # Infer path from file location, strip file-level metadata
         page_data.pop("path", None)
         page_data.pop("name", None)
+        page_data.pop("schema_version", None)
+        page_data.setdefault("parent_id", "")
         page_data["path"] = canvas_path.relative_to(repo_root).as_posix()
 
         entities: dict[str, Entity] = {}

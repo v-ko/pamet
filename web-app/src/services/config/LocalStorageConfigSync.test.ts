@@ -6,10 +6,18 @@ import { DesktopStorageState, ProjectStorageState } from '@/model/config/Service
 import { LocalStorageConfigSync } from './LocalStorageConfigSync';
 
 test('reload restores user config without restoring runtime service status', async () => {
-    const settings = new UserSettings({ id: UserSettings.SINGLETON_ID, parent_id: '', userName: 'Alice' });
+    const settings = new UserSettings({
+        id: UserSettings.SINGLETON_ID,
+        parent_id: '',
+        userId: '',
+        userName: 'Alice',
+        projects: [],
+        themePreference: null,
+        scripts: {},
+    });
     const states = [
         new DesktopStorageState({ id: DesktopStorageState.SINGLETON_ID, parent_id: '', closing: true, config_errors: {} }),
-        new ProjectStorageState({ id: ProjectStorageState.idForProject('p'), parent_id: '', project_id: 'p', phase: 'open', filesystem: null, backup: null, history_error: null }),
+        new ProjectStorageState({ id: ProjectStorageState.idForProject('p'), parent_id: '', project_id: 'p', phase: 'open', filesystem: null, backup: null }),
     ];
     localStorage.clear();
     const store = new InMemoryStore();

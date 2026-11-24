@@ -5,8 +5,8 @@ import hmac
 import json
 import logging
 import re
-import threading
-from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
@@ -24,10 +24,13 @@ from fastapi import (
 from fastapi.responses import FileResponse, StreamingResponse
 from sivkit.libs.command import get_command
 from sivkit.libs.model import dump_to_dict
-from sivkit.storage.commit import Commit
+from sivkit.storage.commit import Commit, CommitMetadata
+from sivkit.storage.commit_graph import BranchMetadata
 from sivkit.storage.fs.names import UnsafeName
 from sivkit.storage.fs.ops import Conflict, UnsafePath
 from sivkit.storage.starlette_sync import StarletteSyncEndpoint
+from sivkit.storage.store_sync_service import SCHEMA_VERSION_HEADER
+from sivkit.storage.vcs_adapter import InternalRepoUpdate, SchemaVersionMismatchError
 from starlette.websockets import WebSocket, WebSocketState
 
 import pamet
@@ -37,11 +40,10 @@ from pamet.services.desktop_storage_service import (
 )
 from pamet.services.full_change_history_service import (
     FullChangeHistoryService,
-    HistoryCheckInProgressError,
     HistoryClosedError,
     HistoryCommitNotFoundError,
-    HistoryVerificationError,
-    IntegrityRunningError,
+    HistoryConflictError,
+    HistoryUnreadableError,
     ParentMismatchError,
 )
 from pamet.services.project_sync.project_folder_manager import FileSaveError
@@ -311,15 +313,37 @@ def _history_service(project_id: str) -> FullChangeHistoryService:
         ) from exc
 
 
-def _set_history_error(project_id: str, message: str | None) -> None:
-    pamet.desktop_storage_service().set_history_error(project_id, message)
+@contextmanager
+def _history_errors() -> Iterator[None]:
+    try:
+        yield
+    except SchemaVersionMismatchError as exc:
+        raise HTTPException(
+            status_code=426,
+            detail={
+                "local_version": exc.local_version,
+                "remote_version": exc.remote_version,
+                "message": str(exc),
+            },
+        ) from exc
+    except HistoryUnreadableError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "history_unreadable", "message": str(exc)},
+        ) from exc
+    except (HistoryConflictError, ParentMismatchError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HistoryClosedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @desktop_router.post(
     "/desktop/projects/{project_id}/changes/history/commits",
     dependencies=[Depends(require_desktop_auth)],
 )
-async def change_history_append(project_id: str, payload: dict = Body(...)):
+async def change_history_append(
+    project_id: str, request: Request, payload: dict = Body(...)
+):
     """Append commits in one transaction; 409 if the first parent isn't the head."""
     history_service = _history_service(project_id)
     try:
@@ -328,46 +352,86 @@ async def change_history_append(project_id: str, payload: dict = Body(...)):
         raise HTTPException(status_code=400, detail=f"Bad commits: {exc}") from exc
     if not commits:
         raise HTTPException(status_code=400, detail="'commits' must not be empty")
-    try:
+    with _history_errors():
+        await history_service.check_schema_version(
+            request.headers.get(SCHEMA_VERSION_HEADER)
+        )
         head_id = await history_service.append(commits)
-    except ParentMismatchError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"head_id": head_id}
 
 
 @desktop_router.post(
-    "/desktop/projects/{project_id}/changes/history/check",
+    "/desktop/projects/{project_id}/changes/history/commits/batch",
     dependencies=[Depends(require_desktop_auth)],
 )
-async def change_history_verify_and_reconcile(
-    project_id: str, payload: dict = Body(...)
+async def change_history_commits_batch(
+    project_id: str, request: Request, payload: dict = Body(...)
 ):
-    """Verify stored hashes and automatically commit any missing project changes."""
+    """Fetch specific commits by IDs via POST body to avoid URL length limits."""
     history_service = _history_service(project_id)
-    entities = payload.get("entities")
-    snapshot_hash = payload.get("snapshot_hash")
-    if not isinstance(entities, list) or not isinstance(snapshot_hash, str):
-        raise HTTPException(
-            status_code=400, detail="Expected 'entities' list and 'snapshot_hash'"
+    ids = payload.get("ids")
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise HTTPException(status_code=400, detail="'ids' must be a list of strings")
+    with _history_errors():
+        await history_service.check_schema_version(
+            request.headers.get(SCHEMA_VERSION_HEADER)
         )
+        if not ids:
+            return []
+        full_commits = await history_service.get_commits(ids)
+    return [c.asdict() for c in full_commits]
+
+
+@desktop_router.post(
+    "/desktop/projects/{project_id}/changes/history/update",
+    dependencies=[Depends(require_desktop_auth)],
+)
+async def change_history_update(
+    project_id: str, request: Request, payload: dict = Body(...)
+):
+    """Write an approved fix in one transaction; 409 if the head changed."""
+    history_service = _history_service(project_id)
     try:
-        result = await history_service.verify_and_reconcile(entities, snapshot_hash)
-    except HistoryCheckInProgressError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except HistoryClosedError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except HistoryVerificationError as exc:
-        _set_history_error(project_id, str(exc))
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if result["mismatches"]:
-        _set_history_error(
-            project_id, f"hash mismatch in {result['mismatches']} history commits"
+        data = payload["update"]
+        update = InternalRepoUpdate(
+            added_commits=[Commit.from_dict(c) for c in data["added_commits"]],
+            removed_commits=[
+                CommitMetadata.from_dict(c) for c in data["removed_commits"]
+            ],
+            updated_commits=[Commit.from_dict(c) for c in data["updated_commits"]],
+            added_branches=[
+                BranchMetadata.from_dict(b) for b in data["added_branches"]
+            ],
+            updated_branches=[
+                BranchMetadata.from_dict(b) for b in data["updated_branches"]
+            ],
+            removed_branches=[
+                BranchMetadata.from_dict(b) for b in data["removed_branches"]
+            ],
         )
-    elif result["hashes_disagree"]:
-        _set_history_error(project_id, "hash mismatch between TS and Python")
-    else:
-        _set_history_error(project_id, None)
-    return result
+        expected_head = payload["expected_head"]
+    except (KeyError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Bad update: {exc}") from exc
+    if not isinstance(expected_head, str):
+        raise HTTPException(status_code=400, detail="'expected_head' must be a string")
+    with _history_errors():
+        await history_service.check_schema_version(
+            request.headers.get(SCHEMA_VERSION_HEADER)
+        )
+        head_id = await history_service.update(update, expected_head)
+    return {"head_id": head_id}
+
+
+@desktop_router.post(
+    "/desktop/projects/{project_id}/changes/history/start-new",
+    dependencies=[Depends(require_desktop_auth)],
+)
+async def change_history_start_new(project_id: str):
+    """Move an unreadable history database aside; 409 if it is readable."""
+    history_service = _history_service(project_id)
+    with _history_errors():
+        moved = await history_service.start_new_history()
+    return {"moved_to": moved}
 
 
 @desktop_router.get("/desktop/projects/{project_id}/changes/history/branches")
@@ -378,7 +442,8 @@ async def change_history_branches(
 ):
     """Return branch metadata for the change-history repository."""
     history_service = _history_service(project_id)
-    graph = await history_service.commit_graph()
+    with _history_errors():
+        graph = await history_service.commit_graph()
     return [b.asdict() for b in graph.branches()]
 
 
@@ -395,7 +460,11 @@ async def change_history_commit_graph(
     Returns ``{"branches": [...], "commits": [...]}``.
     """
     history_service = _history_service(project_id)
-    graph = await history_service.commit_graph()
+    with _history_errors():
+        await history_service.check_schema_version(
+            request.headers.get(SCHEMA_VERSION_HEADER)
+        )
+        graph = await history_service.commit_graph()
     return graph.data().__dict__
 
 
@@ -431,114 +500,29 @@ async def change_history_commits(
 
     # Mode 1: fetch by IDs
     if ids:
-        full_commits = await history_service.get_commits(ids)
+        with _history_errors():
+            await history_service.check_schema_version(
+                request.headers.get(SCHEMA_VERSION_HEADER)
+            )
+            full_commits = await history_service.get_commits(ids)
         return [c.asdict() for c in full_commits]
 
     # Mode 2: paginated walk
     count = min(max(count, 1), 500)
 
     try:
-        commits, has_more = await history_service.get_commits_page(
-            branch, from_id, count
-        )
+        with _history_errors():
+            await history_service.check_schema_version(
+                request.headers.get(SCHEMA_VERSION_HEADER)
+            )
+            commits, has_more = await history_service.get_commits_page(
+                branch, from_id, count
+            )
     except HistoryCommitNotFoundError as exc:
         raise HTTPException(
             status_code=404, detail=f"Commit {from_id} not found on branch {branch}"
         ) from exc
     return {"commits": [commit.asdict() for commit in commits], "has_more": has_more}
-
-
-# ---------------------------------------------------------------------------
-# Change-history VCS integrity endpoints
-# ---------------------------------------------------------------------------
-
-
-def _start_integrity_run(
-    project_id: str,
-    start: Callable[
-        [FullChangeHistoryService, Callable[[dict | None], None]], asyncio.Future
-    ],
-) -> StreamingResponse:
-    history_service = _history_service(project_id)
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[dict | None] = asyncio.Queue()
-    listening = threading.Event()
-    listening.set()
-
-    def deliver(event: dict | None) -> None:
-        if listening.is_set():
-            queue.put_nowait(event)
-
-    def post(event: dict | None) -> None:
-        if listening.is_set():
-            loop.call_soon_threadsafe(deliver, event)
-
-    def end_stream() -> None:
-        listening.clear()
-        queue.put_nowait(None)
-
-    dss = pamet.desktop_storage_service()
-    remove_close_callback = dss.register_close_callback(end_stream, project_id)
-    try:
-        operation = start(history_service, post)
-    except IntegrityRunningError as exc:
-        remove_close_callback()
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    def finished(result: asyncio.Future) -> None:
-        try:
-            summary = result.result()
-            _set_history_error(project_id, summary.pop("history_error", None))
-            post({"type": "done", **summary})
-        except Exception as exc:
-            log.exception("Change history integrity run failed")
-            _set_history_error(project_id, str(exc))
-            post({"type": "error", "message": str(exc)})
-        finally:
-            post(None)
-            remove_close_callback()
-
-    operation.add_done_callback(finished)
-
-    # A client that disconnects stops the stream, not the run.
-    async def _sse_generator():
-        try:
-            while (event := await queue.get()) is not None:
-                yield f"data: {json.dumps(event)}\n\n"
-        finally:
-            listening.clear()
-            remove_close_callback()
-
-    return StreamingResponse(
-        _sse_generator(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-@desktop_router.post(
-    "/desktop/projects/{project_id}/changes/history/check-all",
-    dependencies=[Depends(require_desktop_auth)],
-)
-async def change_history_check_all(project_id: str):
-    """Replay all history and propose one fix. Streams progress via SSE."""
-    # Snapshot the project state on the loop; the store is loop-owned.
-    head = list(_project_runtime(project_id).store.find())
-    return _start_integrity_run(
-        project_id, lambda service, post: service.start_check(head, post)
-    )
-
-
-@desktop_router.post(
-    "/desktop/projects/{project_id}/changes/history/apply-fix",
-    dependencies=[Depends(require_desktop_auth)],
-)
-async def change_history_apply_fix(project_id: str, payload: dict = Body(...)):
-    """Apply a fix the user approved, if a rerun proposes it again. Streams progress via SSE."""
-    head = list(_project_runtime(project_id).store.find())
-    return _start_integrity_run(
-        project_id, lambda service, post: service.start_fix(head, payload, post)
-    )
 
 
 @desktop_router.get(

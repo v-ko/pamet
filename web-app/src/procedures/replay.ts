@@ -8,70 +8,6 @@ import { ReplayPanelViewState } from "@/views/replay/ReplayViewState";
 
 const log = getLogger("ReplayProcedures");
 
-type IntegrityRun = (
-    onProgress: (data: any) => void,
-    onDone: (data: any) => void,
-    onError: (err: string) => void,
-) => void;
-
-/** Run a long-running integrity operation with progress tracking. */
-function runIntegrityOp(state: ReplayPanelViewState, run: IntegrityRun, onDone: (data: any) => void) {
-    replayActions.setIntegrityOp(state, { status: "running", progressIndex: 0, progressTotal: 0, resultSummary: null });
-    run(
-        (data) => {
-            replayActions.setIntegrityOp(state, {
-                ...state.integrityOp,
-                progressIndex: data.index ?? state.integrityOp.progressIndex,
-                progressTotal: data.total ?? state.integrityOp.progressTotal,
-            });
-        },
-        onDone,
-        (err) => {
-            replayActions.setIntegrityOp(state, { status: "error", progressIndex: 0, progressTotal: 0, resultSummary: `Error: ${err}` });
-        },
-    );
-}
-
-/** Check all history. If there are problems, keep the proposed fix for review. */
-export function checkAllHistory(state: ReplayPanelViewState) {
-    runIntegrityOp(
-        state,
-        (...callbacks) => pamet.replayService.checkAllHistory(...callbacks),
-        (data) => {
-            const problems: { message: string }[] = data.problems ?? [];
-            const summary = problems.length
-                ? `Checked ${data.total} commits. ${problems.map(p => p.message).join(". ")}`
-                : `Checked ${data.total} commits: no problems found.`;
-            replayActions.setIntegrityOp(state, {
-                status: "done", progressIndex: 0, progressTotal: 0, resultSummary: summary,
-                proposal: data.proposal ?? null,
-            });
-        },
-    );
-}
-
-/** Apply a fix that the user approved, then restart recording if the project records history. */
-export function applyHistoryFix(state: ReplayPanelViewState, proposal: unknown) {
-    const projectId = pamet.appViewState.currentProjectId;
-    runIntegrityOp(
-        state,
-        (...callbacks) => pamet.replayService.applyHistoryFix(proposal, ...callbacks),
-        (data) => {
-            replayActions.setIntegrityOp(state, {
-                status: "done", progressIndex: 0, progressTotal: 0,
-                resultSummary: `Fix applied. Backup: ${data.backup_path}`,
-            });
-            if (!projectId || pamet.appViewState.currentProjectId !== projectId) return;
-            // A replay error stops recording. Recording checks history again when it starts.
-            if (pamet.loadProjectProperties(projectId)?.record_all_changes) {
-                pamet.storageService.sendToAddon(projectId, 'HistoryAddon', { type: 'setEnabled', enabled: true })
-                    .catch(e => log.error('Failed to restart change history', e));
-            }
-            void buildReplayIndex();
-        },
-    );
-}
-
 /** Guard against concurrent index builds (e.g. rapid project switches). */
 let _buildGeneration = 0;
 
@@ -92,11 +28,7 @@ export async function buildReplayIndex(): Promise<void> {
 
     const service = pamet.replayService;
     const appViewState = pamet.appViewState;
-    if (replayViewState.integrityOp.status === 'error') {
-        replayActions.setIntegrityOp(replayViewState, {
-            status: 'idle', progressIndex: 0, progressTotal: 0, resultSummary: null,
-        });
-    }
+    if (replayViewState.indexLoadError !== null) replayActions.setIndexLoadError(replayViewState, null);
 
     // Clear old replay state (also stops any running playback)
     service.clear();
@@ -148,10 +80,8 @@ export async function buildReplayIndex(): Promise<void> {
     } catch (err) {
         log.error("Failed to build replay index", err);
         if (isCurrentBuild()) {
-            replayActions.setIntegrityOp(replayViewState, {
-                status: "error", progressIndex: 0, progressTotal: 0,
-                resultSummary: `Could not load history: ${err instanceof Error ? err.message : String(err)}`,
-            });
+            replayActions.setIndexLoadError(replayViewState,
+                `Could not load history: ${err instanceof Error ? err.message : String(err)}`);
         }
     } finally {
         if (isCurrentBuild() && appViewState.loadingDialogState !== null) {

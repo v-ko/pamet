@@ -5,11 +5,11 @@ export interface ProjectPropertiesData extends EntityData {
     title: string;
     description: string;
     created: string;
-    home_page_id?: string;
+    home_page_id: string | null;
     backups_enabled: boolean;
     record_all_changes: boolean;
     files_exclude: Record<string, boolean>;
-    canvas_palette?: { [mode: string]: { [role: string]: string } };
+    canvas_palette: { [mode: string]: { [role: string]: string } } | null;
 }
 
 @entityType('ProjectProperties')
@@ -28,8 +28,8 @@ export class ProjectProperties extends Entity<ProjectPropertiesData> {
 
     get created(): string { return this._data.created; }
 
-    get homePageId(): string | undefined { return this._data.home_page_id; }
-    set homePageId(value: string | undefined) { this._data.home_page_id = value; }
+    get homePageId(): string | null { return this._data.home_page_id; }
+    set homePageId(value: string | null) { this._data.home_page_id = value; }
 
     get backupsEnabled(): boolean { return this._data.backups_enabled; }
     set backupsEnabled(value: boolean) { this._data.backups_enabled = value; }
@@ -40,6 +40,6 @@ export class ProjectProperties extends Entity<ProjectPropertiesData> {
     get filesExclude(): Record<string, boolean> { return this._data.files_exclude; }
     set filesExclude(value: Record<string, boolean>) { this._data.files_exclude = value; }
 
-    get canvasPalette(): { [mode: string]: { [role: string]: string } } | undefined { return this._data.canvas_palette; }
-    set canvasPalette(value: { [mode: string]: { [role: string]: string } } | undefined) { this._data.canvas_palette = value; }
+    get canvasPalette(): { [mode: string]: { [role: string]: string } } | null { return this._data.canvas_palette; }
+    set canvasPalette(value: { [mode: string]: { [role: string]: string } } | null) { this._data.canvas_palette = value; }
 }

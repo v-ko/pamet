@@ -45,7 +45,6 @@ class ProjectStorageState(Entity):
     phase: Literal["loading", "open", "closing"] = "loading"
     filesystem: FileSystemState | None = None
     backup: BackupServiceState | None = None
-    history_error: str | None = None
 
     @staticmethod
     def id_for_project(project_id: str) -> str:

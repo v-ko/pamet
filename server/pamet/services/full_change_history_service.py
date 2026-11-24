@@ -1,8 +1,7 @@
 """Change history: a copy of the project's commits in a separate SQLite repo.
 
-The web app's storage worker appends commits and verifies and reconciles history
-when recording starts, automatically committing any missing project changes.
-The history view checks all history and applies fixes that the user approved.
+The web app's storage worker appends commits and owns the history engine: it
+checks history, proposes fixes and writes approved fixes through `update`.
 The service owns serial worker execution and drains admitted work on close.
 Public methods run on the owner loop; private database methods run in workers.
 """
@@ -11,33 +10,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import threading
-import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, ParamSpec, TypeVar
+from typing import ParamSpec, TypeVar
 
-from sivkit.libs.model import Entity, load_from_dict
+from sivkit.libs.model import get_schema_version
 from sivkit.storage.commit import Commit
 from sivkit.storage.commit_graph import BranchMetadata, CommitGraph
-from sivkit.storage.delta import Delta
-from sivkit.storage.hash_tree import build_hash_tree
-from sivkit.storage.in_memory_store import InMemoryStore
 from sivkit.storage.sqlite_vcs_adapter import SqliteVcsAdapter
-from sivkit.storage.vcs_adapter import InternalRepoUpdate
-from sivkit.util import get_new_id
-from sqlalchemy.exc import DatabaseError
-
-from pamet.storage.history_integrity import (
-    HistoryIntegrityError,
-    backup_database,
-    check_history,
-    history_chain,
-    plan_fix,
-    replay,
-    state_delta,
+from sivkit.storage.store_sync_service import SCHEMA_VERSION_HEADER
+from sivkit.storage.vcs_adapter import (
+    InternalRepoUpdate,
+    SchemaVersionMismatchError,
 )
+from sqlalchemy.exc import DatabaseError, OperationalError
 
 log = logging.getLogger(__name__)
 
@@ -54,20 +41,21 @@ class HistoryClosedError(RuntimeError):
     pass
 
 
-class HistoryCheckInProgressError(RuntimeError):
+class HistoryConflictError(RuntimeError):
     pass
 
 
-class HistoryVerificationError(ValueError):
-    pass
-
-
-class IntegrityRunningError(RuntimeError):
+class HistoryUnreadableError(RuntimeError):
     pass
 
 
 class HistoryCommitNotFoundError(KeyError):
     pass
+
+
+def _is_unreadable(exc: DatabaseError) -> bool:
+    # Locks and other operational errors are not damage to the file.
+    return not isinstance(exc, OperationalError)
 
 
 def _repository_update(
@@ -94,11 +82,6 @@ class FullChangeHistoryService:
         self._closing = False
         self._adapter: SqliteVcsAdapter | None = None
         self._head_commit_id = ""
-        self._integrity_task: asyncio.Task | None = None
-        self._verification_task: asyncio.Task | None = None
-        self._verification_snapshot_hash: str | None = None
-        self._verification_cancel: threading.Event | None = None
-        self._integrity_cancel: threading.Event | None = None
 
     def _start_worker_task(
         self, method: Callable[P, T], *args: P.args, **kwargs: P.kwargs
@@ -109,7 +92,14 @@ class FullChangeHistoryService:
 
         async def run() -> T:
             async with self._lock:
-                return await asyncio.to_thread(method, *args, **kwargs)
+                try:
+                    return await asyncio.to_thread(method, *args, **kwargs)
+                except DatabaseError as exc:
+                    if not _is_unreadable(exc):
+                        raise
+                    raise HistoryUnreadableError(
+                        f"History database is unreadable: {exc.orig or exc}"
+                    ) from exc
 
         task = asyncio.create_task(run())
         self._tasks.add(task)
@@ -122,37 +112,41 @@ class FullChangeHistoryService:
             task.exception()  # Retrieve failures even when the caller disconnected.
 
     async def append(self, commits: list[Commit]) -> str:
-        """Append one batch, preserving order with checks, repairs and reads."""
+        """Append one batch, preserving order with updates and reads."""
         return await asyncio.shield(self._start_worker_task(self._append, commits))
 
-    async def verify_and_reconcile(
-        self, entities: list[dict[str, Any]], snapshot_hash: str
-    ) -> dict[str, Any]:
-        if self._verification_task is not None and not self._verification_task.done():
-            if snapshot_hash != self._verification_snapshot_hash:
-                raise HistoryCheckInProgressError(
-                    "A check for a different project snapshot is already running"
-                )
-            task = self._verification_task
-        else:
-            cancel = threading.Event()
-            task = self._start_worker_task(
-                self._verify_and_reconcile, entities, snapshot_hash, cancel
-            )
-            self._verification_task = task
-            self._verification_snapshot_hash = snapshot_hash
-            self._verification_cancel = cancel
-            task.add_done_callback(self._verification_done)
-        return await asyncio.shield(task)
+    async def update(self, update: InternalRepoUpdate, expected_head: str) -> str:
+        """Write a fix in one transaction if the head is still `expected_head`."""
+        return await asyncio.shield(
+            self._start_worker_task(self._update, update, expected_head)
+        )
 
-    def _verification_done(self, task: asyncio.Task) -> None:
-        if self._verification_task is task:
-            self._verification_task = None
-            self._verification_snapshot_hash = None
-            self._verification_cancel = None
+    async def start_new_history(self) -> str:
+        """Move an unreadable database aside. Returns the new path of the old file."""
+        return await asyncio.shield(self._start_worker_task(self._start_new_history))
 
     async def commit_graph(self) -> CommitGraph:
         return await asyncio.shield(self._start_worker_task(self._commit_graph))
+
+    async def schema_version(self) -> int:
+        return await asyncio.shield(self._start_worker_task(self._schema_version))
+
+    async def check_schema_version(self, header_value: str | None) -> None:
+        local_version = await self.schema_version()
+        if header_value is None:
+            raise SchemaVersionMismatchError(
+                local_version, -1, f"Missing {SCHEMA_VERSION_HEADER} header"
+            )
+        try:
+            remote_version = int(header_value)
+        except ValueError as exc:
+            raise SchemaVersionMismatchError(
+                local_version,
+                -1,
+                f"Invalid {SCHEMA_VERSION_HEADER} header: {header_value!r}",
+            ) from exc
+        if remote_version != local_version:
+            raise SchemaVersionMismatchError(local_version, remote_version)
 
     async def get_commits(self, ids: list[str]) -> list[Commit]:
         return await asyncio.shield(self._start_worker_task(self._get_commits, ids))
@@ -164,52 +158,10 @@ class FullChangeHistoryService:
             self._start_worker_task(self._get_commits_page, branch, from_id, count)
         )
 
-    def start_check(
-        self, head: list[Entity], on_progress: Callable[[dict], None]
-    ) -> asyncio.Future[dict]:
-        """Check all history against the project state `head` and propose a fix."""
-        return self._start_integrity(self._run_check, on_progress, head)
-
-    def start_fix(
-        self,
-        head: list[Entity],
-        proposal: dict[str, Any],
-        on_progress: Callable[[dict], None],
-    ) -> asyncio.Future[dict]:
-        """Check again, and if the approved fix still holds, back up and apply it."""
-        return self._start_integrity(self._apply_fix, on_progress, head, proposal)
-
-    def _start_integrity(
-        self,
-        method: Callable[..., dict],
-        on_progress: Callable[[dict], None],
-        *args: Any,
-    ) -> asyncio.Future[dict]:
-        """Start a check or fix independent of its stream; progress runs in the worker."""
-        if self._integrity_task is not None and not self._integrity_task.done():
-            raise IntegrityRunningError("An integrity operation is already running")
-        # Admission is synchronous so the route can reject a second run before
-        # returning its StreamingResponse. The returned future is cancellation-safe.
-        cancel = threading.Event()
-        self._integrity_task = self._start_worker_task(
-            method, *args, on_progress, cancel
-        )
-        self._integrity_cancel = cancel
-        self._integrity_task.add_done_callback(self._integrity_done)
-        return asyncio.shield(self._integrity_task)
-
-    def _integrity_done(self, task: asyncio.Task) -> None:
-        if self._integrity_task is task:
-            self._integrity_cancel = None
-
     async def close(self) -> None:
         """Refuse new work, drain admitted jobs and close SQLite. Safe to repeat."""
         if self._close_task is None:
             self._closing = True
-            if self._verification_cancel is not None:
-                self._verification_cancel.set()
-            if self._integrity_cancel is not None:
-                self._integrity_cancel.set()
             self._close_task = asyncio.create_task(self._drain_and_close())
             self._close_task.add_done_callback(self._task_done)
         await asyncio.shield(self._close_task)
@@ -270,74 +222,26 @@ class FullChangeHistoryService:
         self._append_commits(adapter, commits)
         return self._head_commit_id
 
-    def _replay_history(self, cancel: threading.Event):
-        """Strictly replay the main branch; an empty store when there is no history."""
-        try:
-            adapter = self._load_existing_history()
-            ids = (
-                history_chain(adapter.get_commit_graph(), BRANCH)
-                if adapter is not None
-                else []
+    def _update(self, update: InternalRepoUpdate, expected_head: str) -> str:
+        adapter = self._load_existing_history()
+        if adapter is None or self._head_commit_id != expected_head:
+            raise HistoryConflictError(
+                f"History head is {self._head_commit_id!r}, expected {expected_head!r}"
             )
-            result = replay(adapter, ids, stop=cancel)  # type: ignore[arg-type]
-        except InterruptedError as exc:
-            raise HistoryClosedError("Change history is closing") from exc
-        except DatabaseError as exc:
-            raise HistoryVerificationError(
-                f"History database is unreadable: {exc}. Open history to review a fix."
-            ) from exc
-        if result.error is not None:
-            raise HistoryVerificationError(
-                f"{result.error}. Open history to review a fix."
-            )
-        return result
+        # Snapshot caches can refer to removed or changed commits. Drop them
+        # first: an interrupted fix then loses only caches.
+        for commit_id in adapter.snapshot_commit_ids():
+            adapter.delete_snapshot(commit_id)
+        adapter.apply_update(update)
+        branch = adapter.get_commit_graph().branch(BRANCH)
+        self._head_commit_id = (branch.head_commit_id if branch else None) or ""
+        return self._head_commit_id
 
-    def _build_reconciliation_commit(self, delta: Delta, head: list[Entity]) -> Commit:
-        """Hash the target using the same Python models as history verification."""
-        target_store = InMemoryStore()
-        target_store.load_data(head)
-        return Commit(
-            id=get_new_id(),
-            parent_id=self._head_commit_id,
-            snapshot_hash=build_hash_tree(target_store).root_hash(),
-            timestamp=int(time.time() * 1000),
-            message="History patch",
-            delta_data=delta.asdict(),
-        )
-
-    def _verify_and_reconcile(
-        self,
-        entities: list[dict[str, Any]],
-        snapshot_hash: str,
-        cancel: threading.Event,
-    ) -> dict:
-        """Strictly replay history and append a History patch if the project differs."""
-        if cancel.is_set():
-            raise HistoryClosedError("Change history is closing")
-        replayed = self._replay_history(cancel)
-        hashes_disagree = False
-        if replayed.tree.root_hash() != snapshot_hash:
-            if cancel.is_set():
-                raise HistoryClosedError("Change history is closing")
-            head = [load_from_dict(dict(data)) for data in entities]
-            reconciliation_delta = state_delta(list(replayed.store.find()), head)
-            if reconciliation_delta.is_empty():
-                hashes_disagree = True
-            else:
-                patch = self._build_reconciliation_commit(reconciliation_delta, head)
-                if cancel.is_set():
-                    raise HistoryClosedError("Change history is closing")
-                # From here through append is one accepted history write; let
-                # it finish if shutdown starts while SQLite is being updated.
-                adapter = self._ensure_history_created()
-                self._append_commits(adapter, [patch])
-                hashes_disagree = patch.snapshot_hash != snapshot_hash
-                log.info("Patched change history with %s", patch.id)
-        return {
-            "head_id": self._head_commit_id,
-            "mismatches": len(replayed.mismatches),
-            "hashes_disagree": hashes_disagree,
-        }
+    def _schema_version(self) -> int:
+        adapter = self._load_existing_history()
+        if adapter is None:
+            return get_schema_version()
+        return adapter.get_stored_schema_version()
 
     def _commit_graph(self) -> CommitGraph:
         adapter = self._load_existing_history()
@@ -368,98 +272,29 @@ class FullChangeHistoryService:
             [commit.id for commit in selected]
         ), start + count < len(commits)
 
-    def _run_check(
-        self,
-        head: list[Entity],
-        on_progress: Callable[[dict], None],
-        cancel: threading.Event,
-    ) -> dict:
-        """Report problems and one proposed fix. Never writes."""
+    def _start_new_history(self) -> str:
+        """Move the database aside only if it is unreadable. Recording starts a new one."""
         try:
             adapter = self._load_existing_history()
-            if adapter is None:
-                return {
-                    "total": 0,
-                    "problems": [],
-                    "proposal": None,
-                    "history_error": None,
-                }
-            result = check_history(
-                adapter, BRANCH, head, on_progress=on_progress, stop=cancel
-            )
-        except InterruptedError as exc:
-            raise HistoryClosedError("Change history is closing") from exc
-        except HistoryIntegrityError as exc:
-            raise HistoryVerificationError(str(exc)) from exc
+            if adapter is not None:
+                adapter.get_commits()
         except DatabaseError as exc:
-            message = f"History database is unreadable: {exc}"
-            result = {
-                "total": 0,
-                "problems": [{"type": "unreadable_db", "message": message}],
-                "proposal": {
-                    "description": f"{message}. Rename the database file and "
-                    "start a new history.",
-                    "new_history": True,
-                },
-            }
-        problem = next(iter(result["problems"]), None)
-        return {**result, "history_error": problem["message"] if problem else None}
-
-    def _apply_fix(
-        self,
-        head: list[Entity],
-        proposal: dict[str, Any],
-        on_progress: Callable[[dict], None],
-        cancel: threading.Event,
-    ) -> dict:
-        """Apply an approved fix if a rerun proposes it again. A rejected fix writes nothing."""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        if proposal.get("new_history"):
-            try:
-                self._replay_history(cancel)
-            except HistoryVerificationError as exc:
-                if isinstance(exc.__cause__, DatabaseError):
-                    return self._start_new_history(timestamp)
-            raise HistoryVerificationError(
-                "Fix rejected: the history database is readable"
-            )
-        adapter = self._load_existing_history()
-        if adapter is None:
-            raise HistoryVerificationError("There is no history to fix")
-        try:
-            update = plan_fix(
-                adapter, BRANCH, head, proposal, on_progress=on_progress, stop=cancel
-            )
-        except InterruptedError as exc:
-            raise HistoryClosedError("Change history is closing") from exc
-        except HistoryIntegrityError as exc:
-            raise HistoryVerificationError(f"Fix rejected: {exc}") from exc
-        backup = self._db_path.with_name(f"{self._db_path.stem}.backup-{timestamp}.db")
-        backup_database(self._db_path, backup)
-        adapter.apply_update(update)
-        # Snapshot caches can refer to removed or changed commits.
-        for commit_id in adapter.snapshot_commit_ids():
-            adapter.delete_snapshot(commit_id)
-        branch = adapter.get_commit_graph().branch(BRANCH)
-        self._head_commit_id = (branch.head_commit_id if branch else None) or ""
-        return {
-            "head_id": self._head_commit_id,
-            "backup_path": str(backup),
-            "history_error": None,
-        }
-
-    def _start_new_history(self, timestamp: str) -> dict:
-        """Move the database aside. The next startup check starts a new history."""
+            if not _is_unreadable(exc):
+                raise
+        else:
+            raise HistoryConflictError("The history database is readable")
         if self._adapter is not None:
             self._adapter.close()
             self._adapter = None
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         moved = self._db_path.with_name(f"{self._db_path.stem}.broken-{timestamp}.db")
         for suffix in ("", "-wal", "-shm", "-journal"):
             source = Path(f"{self._db_path}{suffix}")
             if source.exists():
                 source.rename(f"{moved}{suffix}")
         self._head_commit_id = ""
-        return {"head_id": "", "backup_path": str(moved), "history_error": None}
+        log.warning("Moved unreadable change history to %s", moved)
+        return str(moved)
 
     def _close(self) -> None:
         if self._adapter is not None:

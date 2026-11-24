@@ -10,6 +10,6 @@ getLogger('shared-worker');
 registerEntityClasses();
 
 let storageService = new StorageService([
-    historyAddonDescriptor({ check: 'local', vcsAdapter: 'IndexedDB' }),
+    historyAddonDescriptor({ adapter: 'IndexedDB' }),
 ]);
 setupSharedWorker(storageService);

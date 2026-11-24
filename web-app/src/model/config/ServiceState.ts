@@ -34,7 +34,6 @@ export interface ProjectStorageStateData extends EntityData {
     phase: 'loading' | 'open' | 'closing';
     filesystem: FileSystemState | null;
     backup: BackupServiceState | null;
-    history_error: string | null;
 }
 
 @entityType('DesktopStorageState')

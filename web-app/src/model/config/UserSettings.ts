@@ -25,29 +25,29 @@ export interface ScriptSettings {
 }
 
 export interface UserSettingsData extends EntityData {
-    userId?: string;
-    userName?: string;
-    projects?: ProjectReference[];
-    themePreference?: ThemePreference;
-    scripts?: ScriptSettings;
+    userId: string;
+    userName: string;
+    projects: ProjectReference[];
+    themePreference: ThemePreference | null;
+    scripts: ScriptSettings;
 }
 
 @entityType('UserSettings')
 export class UserSettings extends Entity<UserSettingsData> {
     static readonly SINGLETON_ID = 'user-settings';
 
-    get userId(): string | undefined { return this._data.userId; }
-    set userId(value: string | undefined) { this._data.userId = value; }
+    get userId(): string { return this._data.userId; }
+    set userId(value: string) { this._data.userId = value; }
 
-    get userName(): string | undefined { return this._data.userName; }
-    set userName(value: string | undefined) { this._data.userName = value; }
+    get userName(): string { return this._data.userName; }
+    set userName(value: string) { this._data.userName = value; }
 
-    get projects(): ProjectReference[] { return this._data.projects ?? []; }
+    get projects(): ProjectReference[] { return this._data.projects; }
     set projects(value: ProjectReference[]) { this._data.projects = value; }
 
-    get themePreference(): ThemePreference | undefined { return this._data.themePreference; }
-    set themePreference(value: ThemePreference | undefined) { this._data.themePreference = value; }
+    get themePreference(): ThemePreference | null { return this._data.themePreference; }
+    set themePreference(value: ThemePreference | null) { this._data.themePreference = value; }
 
-    get scripts(): ScriptSettings { return this._data.scripts ?? {}; }
+    get scripts(): ScriptSettings { return this._data.scripts; }
     set scripts(value: ScriptSettings) { this._data.scripts = value; }
 }

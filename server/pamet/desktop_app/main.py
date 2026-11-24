@@ -349,7 +349,10 @@ def main(
     )
 
     startup_task = asyncio.ensure_future(startup())  # noqa: F841 — keeps it alive
-    return app.exec()
+    exit_code = app.exec()
+    # QML teardown fires handlers that call backend; destroy it while backend lives
+    del engine
+    return exit_code
 
 
 if __name__ == "__main__":

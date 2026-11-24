@@ -3,311 +3,445 @@ import type { ProjectStorageManager, StorageAddon } from 'sivkit/storage/managem
 import type { StorageAddonDescriptor } from 'sivkit/storage/management/StorageService';
 import { IndexedDBVcsAdapter } from 'sivkit/storage/repository/IndexedDBVcsAdapter';
 import type { DomainStoreAdapterArgs } from 'sivkit/storage/domain-store-adapter/DomainStoreAdapter';
-import { buildRestApiAuthHeaders } from 'sivkit/storage/rest-api/Auth';
-import { getVcsAdapter } from 'sivkit/storage/repository/Repository';
-import type { VcsAdapter } from 'sivkit/storage/repository/VcsAdapter';
+import { CorruptVcsStoreError } from 'sivkit/storage/repository/VcsAdapter';
 import { Commit, type CommitData } from 'sivkit/storage/version-control/Commit';
-import { buildHashTree, updateHashTree } from 'sivkit/storage/version-control/HashTree';
+import { buildHashTree } from 'sivkit/storage/version-control/HashTree';
+import {
+    HistoryIntegrityError, HistoryRunAbortedError, buildFixUpdate, describeHealing, healHistory, replayHistory, stateDelta,
+    type HealingAction, type HistoryProblemItem,
+} from 'sivkit/storage/version-control/HistoryIntegrity';
 import { InMemoryStore } from 'sivkit/storage/domain-store/InMemoryStore';
-import { Delta } from 'sivkit/model/Delta';
-import { dumpToDict } from 'sivkit/model/Entity';
+import type { Entity, EntityData } from 'sivkit/model/Entity';
 import { createId } from 'sivkit/util/base';
+import { DesktopHistoryRepo, HISTORY_BRANCH, LocalHistoryRepo, localHistoryStoreId, type HistoryRepo } from '@/storage/HistoryRepo';
 
 const log = getLogger('HistoryAddon');
 
-const BRANCH = 'main';
-const REPLAY_BATCH = 500;
 const RETRY_DELAY_MS = 3000;
-const REQUEST_TIMEOUT_MS = 15000;
 
+/** Selects where history is stored. The engine is the same for all. */
 export type HistoryAddonConfig =
-    | { check: 'backend' }
-    | { check: 'local', vcsAdapter: 'IndexedDB' | 'InMemory' };
+    | { adapter: 'desktop' }
+    | { adapter: 'IndexedDB' | 'InMemory' };
 
 /** Desktop disconnects preserve backend history; offline removal erases its local copy. */
 export function historyAddonDescriptor(config: HistoryAddonConfig): StorageAddonDescriptor {
     return {
         name: 'HistoryAddon',
         create: psm => new HistoryAddon(psm, config),
-        eraseLocalStorage: config.check === 'local' && config.vcsAdapter === 'IndexedDB'
+        eraseLocalStorage: config.adapter === 'IndexedDB'
             ? async storageConfig => {
                 // Delete directly: missing history must not be opened or seeded.
-                await new IndexedDBVcsAdapter(`${storageConfig.projectId}-history`).eraseStorage();
+                await new IndexedDBVcsAdapter(localHistoryStoreId(storageConfig.projectId)).eraseStorage();
             }
             : undefined,
     };
 }
 
-export interface ReconciliationResult {
-    head_id: string;
-    mismatches: number;
-    hashes_disagree?: boolean;
+export type HistoryProblem = { message: string; source: 'startup' | 'recording' | 'diagnostic' | 'fix'; at: number };
+
+export type HistoryDiagnosticItem = HistoryProblemItem | { type: 'unreadable_db'; message: string };
+
+export interface HistoryFixProposal {
+    description: string;
+    actions: HealingAction[];
+    /** The database is unreadable. The fix replaces it with a new, empty history. */
+    newHistory?: boolean;
+}
+
+export type DiagnosticStage =
+    | { kind: 'notRun' }
+    | { kind: 'running'; done: number; total: number }
+    | { kind: 'finished'; at: number; total: number; problems: HistoryDiagnosticItem[]; proposal: HistoryFixProposal | null }
+    | { kind: 'failed'; at: number; message: string };
+
+export type FixStage =
+    | { kind: 'none' }
+    | { kind: 'applying'; done: number; total: number }
+    | { kind: 'applied'; at: number }
+    | { kind: 'rejected'; at: number; message: string };
+
+export interface HistoryState {
+    recording: 'off' | 'checking' | 'recording';
+    problem: HistoryProblem | null;
+    diagnostic: DiagnosticStage;
+    fix: FixStage;
+}
+
+export type HistoryAddonMessage =
+    | { type: 'setEnabled'; enabled: boolean }
+    | { type: 'runDiagnostic' }
+    | { type: 'cancelDiagnostic' }
+    | { type: 'applyFix'; proposal: HistoryFixProposal };
+
+interface HistoryJob {
+    run(): Promise<void>;
+    /** The job did not run, for example because another window holds the history lock. */
+    skip(message: string): void;
+}
+
+function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
 }
 
 /**
- * Copies every main-branch commit into a separate history store while
- * enabled. Records only while holding the `history-${projectId}` Web Lock.
+ * Copies every main-branch commit into a separate history while enabled,
+ * checks history and writes approved fixes. All history access runs in one
+ * worker session that holds the `history-${projectId}` Web Lock.
+ *
+ * The state goes to the tabs through `publishAddonState`. History problems
+ * are not reported as storage errors: a fix or a clean diagnostic clears them.
  */
 export class HistoryAddon implements StorageAddon {
     private _psm: ProjectStorageManager;
-    private _config: HistoryAddonConfig;
     private _projectId: string;
-    private _historyUrl = '';
-    private _headers: HeadersInit = {};
-    private _adapter: VcsAdapter | null = null;
+    private _repo: HistoryRepo;
 
-    private _state: 'off' | 'checking' | 'recording' = 'off';
-    // A re-enable requests the next session; it must not cancel the current drain.
+    private _state: HistoryState = {
+        recording: 'off', problem: null, diagnostic: { kind: 'notRun' }, fix: { kind: 'none' },
+    };
+    private _enabled = false;
+    // Off after a failed check or append, until a re-enable, a fix or a clean diagnostic.
     private _recordingRequested = false;
-    private _draining = false;
     private _disposed = false;
+    private _disposeAbort = new AbortController();
+    private _jobAbort: AbortController | null = null;
+    private _jobs: HistoryJob[] = [];
     private _worker: Promise<void> | null = null;
     private _wakeWorker: (() => void) | null = null;
     private _retryTimer: ReturnType<typeof setTimeout> | null = null;
-    private _failureReported = false;
     private _headId = '';
     private _queue: CommitData[] = [];
-    /** Cancels the active history-check HTTP request when the project unloads. */
-    private _historyCheckRequestAbortController: AbortController | null = null;
 
     constructor(psm: ProjectStorageManager, config: HistoryAddonConfig) {
         this._psm = psm;
-        this._config = config;
         this._projectId = psm.config.projectId;
-        if (config.check === 'backend') {
+        if (config.adapter === 'desktop') {
             const dsArgs = psm.config.domainStore?.args as DomainStoreAdapterArgs | undefined;
-            if (!dsArgs) throw new Error('HistoryAddon backend check requires domainStore args');
-            this._historyUrl = `${dsArgs.baseUrl}/desktop/projects/${encodeURIComponent(dsArgs.projectId)}/changes/history`;
-            this._headers = { ...buildRestApiAuthHeaders(dsArgs.auth), 'Content-Type': 'application/json' };
+            if (!dsArgs) throw new Error('Desktop history requires domainStore args');
+            this._repo = new DesktopHistoryRepo(dsArgs);
+        } else {
+            this._repo = new LocalHistoryRepo(config.adapter, this._projectId);
         }
+    }
+
+    get state(): HistoryState {
+        return this._state;
     }
 
     async onProjectLoaded(): Promise<void> { }
 
     async onProjectUnloading(): Promise<void> {
         this._disposed = true;
-        this._historyCheckRequestAbortController?.abort();
-        await this._stop();
-        // Keep the adapter across disable/re-enable, but never close it while
-        // the worker is still acquiring or using it.
-        this._adapter?.close();
-        this._adapter = null;
+        this._disposeAbort.abort();
+        this._jobAbort?.abort();
+        if (this._retryTimer !== null) clearTimeout(this._retryTimer);
+        this._retryTimer = null;
+        this._wakeWorker?.();
+        // Queued commits are still written before the repo closes.
+        await this._worker;
+        this._repo.close();
     }
 
     onCommitted(commit: CommitData): void {
-        if (!this._recordingRequested || this._disposed || this._draining || this._state === 'off') return;
+        if (this._disposed || !this._recordingRequested || this._state.recording === 'off') return;
         this._queue.push(structuredClone(commit));
         this._wakeWorker?.();
     }
 
     onMessage(message: unknown): unknown {
-        const msg = message as { type?: string, enabled?: boolean };
-        if (msg.type !== 'setEnabled') throw new Error(`Unknown HistoryAddon message: ${msg.type}`);
-        if (this._disposed) return;
-        if (!msg.enabled) return this._stop();
-        this._recordingRequested = true;
+        const msg = message as HistoryAddonMessage;
+        if (this._disposed) return undefined;
+        switch (msg.type) {
+            case 'setEnabled':
+                // Tabs repeat the setting on every property change. Only a change counts.
+                if (msg.enabled === this._enabled) return undefined;
+                this._enabled = msg.enabled;
+                this._recordingRequested = msg.enabled;
+                if (!msg.enabled) {
+                    // Later commits are not recorded, so a re-enable must check history again.
+                    if (this._state.recording !== 'off') this._setState({ recording: 'off' });
+                    this._jobAbort?.abort();
+                }
+                this._start();
+                return undefined;
+            case 'runDiagnostic': {
+                if (this._jobRunning()) return undefined;
+                const abort = this._jobAbort = new AbortController();
+                this._setState({ diagnostic: { kind: 'running', done: 0, total: 0 }, fix: { kind: 'none' } });
+                this._submit({
+                    run: () => this._diagnose(abort.signal),
+                    skip: message => this._setState({ diagnostic: { kind: 'failed', at: Date.now(), message } }),
+                });
+                return undefined;
+            }
+            case 'cancelDiagnostic':
+                if (this._state.diagnostic.kind === 'running') this._jobAbort?.abort();
+                return undefined;
+            case 'applyFix': {
+                if (this._jobRunning()) return undefined;
+                const abort = this._jobAbort = new AbortController();
+                this._setState({ fix: { kind: 'applying', done: 0, total: 0 } });
+                this._submit({
+                    run: () => this._applyFix(msg.proposal, abort.signal),
+                    skip: message => this._setState({
+                        fix: { kind: 'rejected', at: Date.now(), message }, diagnostic: { kind: 'notRun' },
+                    }),
+                });
+                return undefined;
+            }
+            default:
+                throw new Error(`Unknown HistoryAddon message: ${(msg as { type?: string }).type}`);
+        }
+    }
+
+    private _setState(patch: Partial<HistoryState>) {
+        this._state = { ...this._state, ...patch };
+        this._publish();
+    }
+
+    private _publish() {
+        this._psm.parentStorageService?.publishAddonState(this._projectId, 'HistoryAddon', this._state);
+    }
+
+    private _jobRunning(): boolean {
+        return this._state.diagnostic.kind === 'running' || this._state.fix.kind === 'applying';
+    }
+
+    private _submit(job: HistoryJob) {
+        this._jobs.push(job);
         this._start();
-        return undefined;
     }
 
-    get state() {
-        return this._state;
-    }
-
-    private _report(message: string) {
-        log.error(message);
-        this._psm.parentStorageService?.reportError(message);
-    }
-
-    private _stop(): Promise<void> {
-        this._recordingRequested = false;
-        this._draining = true;
-        if (this._retryTimer !== null) clearTimeout(this._retryTimer);
-        this._retryTimer = null;
-        this._wakeWorker?.();
-        return this._worker ?? Promise.resolve();
+    /** After a fix or a clean diagnostic, recording starts again with a startup check. */
+    private _resumeRecording() {
+        if (this._enabled) this._recordingRequested = true;
     }
 
     private _start(): void {
-        if (this._worker || this._retryTimer !== null || !this._recordingRequested || this._disposed) return;
-        this._draining = false;
-        let retry = false;
-        this._worker = Promise.resolve().then(async () => {
-            retry = (await this._runSession()) === 'busy';
+        this._wakeWorker?.();
+        if (this._worker || this._retryTimer !== null || this._disposed) return;
+        if (!this._recordingRequested && !this._jobs.length && !this._queue.length) return;
+        let busy = false;
+        this._worker = this._runSession().then(result => {
+            busy = result === 'busy';
         }).catch(error => {
-            // An append may have succeeded despite a failed response. Reconcile
-            // on the next attempt instead of replaying an uncertain batch.
-            this._queue = [];
-            // A failed check/append needs an explicit re-enable. Replaying a
-            // large or damaged history on a timer can keep a CPU busy forever.
+            log.error('History session failed', error);
             this._recordingRequested = false;
-            if (this._disposed) return;
-            if (!this._failureReported) this._report(`Change history failed: ${error}`);
-            this._failureReported = true;
+            for (const job of this._jobs.splice(0)) job.skip(`History session failed: ${errorMessage(error)}`);
         }).finally(() => {
-            this._state = 'off';
             this._worker = null;
             this._wakeWorker = null;
-            if (!this._recordingRequested || this._disposed) return;
-            if (retry) {
+            if (this._disposed) return;
+            if (!busy) {
+                // Work that arrived while the session ended.
+                this._start();
+                return;
+            }
+            for (const job of this._jobs.splice(0)) job.skip('Another Pamet window uses this history. Try again later.');
+            if (this._recordingRequested) {
                 this._retryTimer = setTimeout(() => {
                     this._retryTimer = null;
                     this._start();
                 }, RETRY_DELAY_MS);
-            } else {
-                // A re-enable received during draining starts only after release.
-                this._start();
             }
         });
     }
 
-    private async _runSession(): Promise<'busy' | 'stopped'> {
-        // The lock covers reconciliation, recording and the final drain.
+    private _runSession(): Promise<'busy' | 'done'> {
         return navigator.locks.request(`history-${this._projectId}`, { ifAvailable: true }, async lock => {
             if (!lock) return 'busy';
-            if (this._draining || this._disposed) return 'stopped';
-
-            this._state = 'checking';
-            const result = this._config.check === 'backend'
-                ? await this._verifyAndReconcileBackend()
-                : await this._verifyAndReconcileLocal();
-            this._headId = result.head_id;
-            if (result.mismatches > 0) {
-                this._report(`Change history: hash mismatch in ${result.mismatches} commits`);
+            try {
+                // Write queued commits even after a disable or an unload.
+                while (!this._disposed || this._queue.length) {
+                    const job = this._disposed ? undefined : this._jobs.shift();
+                    if (job) {
+                        await job.run();
+                    } else if (this._queue.length) {
+                        await this._record();
+                    } else if (!this._recordingRequested) {
+                        break;
+                    } else if (this._state.recording === 'off') {
+                        await this._startRecording();
+                    } else {
+                        await new Promise<void>(resolve => { this._wakeWorker = resolve; });
+                        this._wakeWorker = null;
+                    }
+                }
+            } finally {
+                if (this._state.recording !== 'off') this._setState({ recording: 'off' });
             }
-            if (result.hashes_disagree) {
-                this._report('Change history: hash mismatch between the frontend and the backend');
-            }
-
-            this._state = 'recording';
-            await this._recordUntilStopped();
-            return 'stopped';
+            return 'done';
         });
-    }
-
-    private async _recordUntilStopped(): Promise<void> {
-        // Stop accepting commits on disable, but finish those already queued.
-        while (this._queue.length || (!this._draining && !this._disposed)) {
-            if (this._queue.length) {
-                await this._flush();
-                continue;
-            }
-
-            if (this._failureReported) log.info('Change history recording recovered');
-            this._failureReported = false;
-            await new Promise<void>(resolve => { this._wakeWorker = resolve; });
-            this._wakeWorker = null;
-        }
-    }
-
-    private async _post<T>(path: string, body: string): Promise<T> {
-        const controller = new AbortController();
-        const checking = path === 'check';
-        if (checking && this._disposed) throw new Error('History check stopped during unload');
-        // A full-history check can legitimately take longer than an append.
-        // Timing it out does not stop the backend's job, and used to queue retries.
-        if (checking) this._historyCheckRequestAbortController = controller;
-        const timeout = checking ? undefined : setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-        try {
-            const response = await fetch(`${this._historyUrl}/${path}`, {
-                method: 'POST', headers: this._headers, body, signal: controller.signal,
-            });
-            if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
-            return await response.json() as T;
-        } finally {
-            clearTimeout(timeout);
-            if (this._historyCheckRequestAbortController === controller) this._historyCheckRequestAbortController = null;
-        }
     }
 
     private _underCommitLock<T>(fn: () => Promise<T>): Promise<T> {
         return navigator.locks.request(`storage-commit-${this._projectId}`, fn);
     }
 
-    private async _verifyAndReconcileBackend(): Promise<ReconciliationResult> {
+    /**
+     * Compare the history head with the project. Same hash: record. Different
+     * hash: replay strictly and append one History patch for the difference.
+     */
+    private async _startRecording(): Promise<void> {
+        this._setState({ recording: 'checking' });
         const repo = this._psm.onDeviceRepo;
-        const body = await this._underCommitLock(async () => {
-            this._queue = [];
-            return JSON.stringify({
-                entities: [...repo.headStore.find()].map(e => dumpToDict(e)),
-                snapshot_hash: repo.hashTree.rootHash(),
+        try {
+            const graph = await this._repo.getCommitGraph();
+            const headId = graph.branch(HISTORY_BRANCH)?.head_commit_id ?? '';
+            const storedHash = headId
+                ? graph.commit(headId)?.snapshotHash
+                : (await buildHashTree(new InMemoryStore())).rootHash();
+            const project = await this._underCommitLock(async () => {
+                // The check covers the commits up to here.
+                this._queue = [];
+                return { hash: repo.hashTree.rootHash(), entities: [...repo.headStore.find()].map(e => e.copy()) };
             });
-        });
-        return this._post<ReconciliationResult>('check', body);
-    }
-
-    private async _localAdapter(): Promise<VcsAdapter> {
-        if (this._config.check !== 'local') throw new Error('No local history storage');
-        this._adapter ??= await getVcsAdapter({
-            name: this._config.vcsAdapter,
-            args: { projectId: `${this._projectId}-history`, localBranchName: BRANCH },
-        });
-        return this._adapter;
-    }
-
-    private async _verifyAndReconcileLocal(): Promise<ReconciliationResult> {
-        const adapter = await this._localAdapter();
-        const graph = await adapter.getCommitGraph();
-        const metadata = graph.branch(BRANCH) ? graph.branchCommits(BRANCH) : [];
-
-        const store = new InMemoryStore();
-        const tree = await buildHashTree(store);
-        let mismatches = 0;
-        for (let i = 0; i < metadata.length; i += REPLAY_BATCH) {
-            const commits = await adapter.getCommits(metadata.slice(i, i + REPLAY_BATCH).map(c => c.id));
-            for (const commit of commits) {
-                const applied = store.applyDelta(commit.delta);
-                await updateHashTree(tree, store, applied);
-                if (tree.rootHash() !== commit.snapshotHash) mismatches++;
+            this._headId = headId;
+            if (storedHash !== project.hash) {
+                const replay = await replayHistory(this._repo, HISTORY_BRANCH, { graph, signal: this._disposeAbort.signal });
+                if (replay.error) throw new HistoryIntegrityError(replay.error);
+                if (replay.mismatches.size) {
+                    this._setState({ problem: {
+                        message: `${replay.mismatches.size} commits store a hash that differs from replay.`,
+                        source: 'startup', at: Date.now(),
+                    } });
+                }
+                const delta = stateDelta(replay.store.find(), project.entities);
+                if (!delta.isEmpty()) {
+                    const patch = new Commit({
+                        id: createId(), parent_id: headId, snapshot_hash: project.hash,
+                        timestamp: Date.now(), message: 'History patch', delta_data: delta.data,
+                    });
+                    await this._repo.append([patch]);
+                    this._headId = patch.id;
+                    log.info('Patched change history with', patch.id);
+                }
             }
-        }
-        const headId = metadata.at(-1)?.id ?? '';
-
-        const repo = this._psm.onDeviceRepo;
-        const patch = await this._underCommitLock(async () => {
+            // A disable during the check leaves recording off.
+            if (this._state.recording === 'checking') this._setState({ recording: 'recording' });
+        } catch (error) {
+            this._recordingRequested = false;
             this._queue = [];
-            const delta = Delta.fromEntities(store.find()).reversed();
-            delta.mergeWithPriority(Delta.fromEntities(repo.headStore.find()));
-            if (delta.isEmpty()) return null;
-            return new Commit({
-                id: createId(),
-                parent_id: headId,
-                snapshot_hash: repo.hashTree.rootHash(),
-                timestamp: Date.now(),
-                message: 'History patch',
-                delta_data: delta.data,
+            if (this._disposed) return;
+            log.error('History check failed', error);
+            this._setState({
+                recording: 'off',
+                problem: { message: `History check failed: ${errorMessage(error)}`, source: 'startup', at: Date.now() },
             });
-        });
-        if (!patch) return { head_id: headId, mismatches };
-        await this._appendLocal([patch]);
-        log.info('Patched change history with', patch.id);
-        return { head_id: patch.id, mismatches };
+        }
     }
 
-    private async _appendLocal(commits: Commit[]): Promise<void> {
-        const adapter = await this._localAdapter();
-        await adapter.applyUpdate({
-            addedCommits: commits,
-            removedCommits: [],
-            updatedCommits: [],
-            addedBranches: [],
-            updatedBranches: [{ name: BRANCH, head_commit_id: commits.at(-1)!.id }],
-            removedBranches: [],
-        });
-    }
-
-    private async _flush(): Promise<void> {
+    private async _record(): Promise<void> {
         const commits = this._queue.splice(0);
         let parent = this._headId;
         for (const commit of commits) {
             commit.parent_id = parent;
             parent = commit.id;
         }
-        if (this._config.check === 'backend') {
-            await this._post('commits', JSON.stringify({ commits }));
-        } else {
-            await this._appendLocal(commits.map(c => new Commit(c)));
+        try {
+            await this._repo.append(commits.map(c => new Commit(c)));
+            this._headId = parent;
+        } catch (error) {
+            // The append may have succeeded despite the error. The next startup check covers it.
+            this._queue = [];
+            this._recordingRequested = false;
+            log.error('Recording history failed', error);
+            if (this._disposed) return;
+            this._setState({
+                recording: 'off',
+                problem: { message: `Recording history failed: ${errorMessage(error)}`, source: 'recording', at: Date.now() },
+            });
         }
-        this._headId = parent;
+    }
+
+    /** The project head entities. Commits queued before it are written to history first. */
+    private _headSnapshot(): Promise<Entity<EntityData>[]> {
+        return this._underCommitLock(async () => {
+            if (this._queue.length) await this._record();
+            return [...this._psm.onDeviceRepo.headStore.find()].map(entity => entity.copy());
+        });
+    }
+
+    private async _diagnose(signal: AbortSignal): Promise<void> {
+        try {
+            const head = await this._headSnapshot();
+            const healing = await healHistory(this._repo, HISTORY_BRANCH, head, {
+                signal, onProgress: (done, total) => this._setState({ diagnostic: { kind: 'running', done, total } }),
+            });
+            const proposal = healing.actions.length
+                ? { description: describeHealing(healing.actions), actions: healing.actions }
+                : null;
+            this._finishDiagnostic(healing.total, healing.problems, proposal);
+        } catch (error) {
+            if (error instanceof HistoryRunAbortedError) {
+                this._setState({ diagnostic: { kind: 'notRun' } });
+            } else if (error instanceof CorruptVcsStoreError) {
+                this._finishDiagnostic(0, [{ type: 'unreadable_db', message: error.message }], {
+                    description: 'The history database is unreadable. The fix replaces it with a new, empty history.',
+                    actions: [], newHistory: true,
+                });
+            } else {
+                const at = Date.now();
+                const message = errorMessage(error);
+                this._setState({
+                    diagnostic: { kind: 'failed', at, message },
+                    problem: { message, source: 'diagnostic', at },
+                });
+            }
+        }
+    }
+
+    private _finishDiagnostic(total: number, problems: HistoryDiagnosticItem[], proposal: HistoryFixProposal | null) {
+        const at = Date.now();
+        this._setState({
+            diagnostic: { kind: 'finished', at, total, problems, proposal },
+            problem: problems.length
+                ? { message: problems.map(problem => problem.message).join('\n'), source: 'diagnostic', at }
+                : null,
+        });
+        if (!problems.length) this._resumeRecording();
+    }
+
+    /** Apply an approved fix, only if a new run gives the same fix. */
+    private async _applyFix(proposal: HistoryFixProposal, signal: AbortSignal): Promise<void> {
+        try {
+            if (proposal.newHistory) {
+                await this._confirmUnreadable(signal);
+                await this._repo.startNewHistory();
+                this._headId = '';
+            } else {
+                const head = await this._headSnapshot();
+                const graph = await this._repo.getCommitGraph();
+                const expectedHeadId = graph.branch(HISTORY_BRANCH)?.head_commit_id ?? '';
+                const update = await buildFixUpdate(this._repo, HISTORY_BRANCH, head, proposal.actions, {
+                    graph, signal, onProgress: (done, total) => this._setState({ fix: { kind: 'applying', done, total } }),
+                });
+                this._headId = await this._repo.update(update, expectedHeadId);
+            }
+        } catch (error) {
+            const at = Date.now();
+            const message = errorMessage(error);
+            this._setState({
+                fix: { kind: 'rejected', at, message },
+                diagnostic: { kind: 'notRun' },
+                // A rejected or stopped fix keeps the problem that the diagnostic found.
+                ...(error instanceof HistoryIntegrityError || error instanceof HistoryRunAbortedError
+                    ? {} : { problem: { message, source: 'fix' as const, at } }),
+            });
+            return;
+        }
+        this._setState({ fix: { kind: 'applied', at: Date.now() }, problem: null });
+        this._resumeRecording();
+    }
+
+    private async _confirmUnreadable(signal: AbortSignal): Promise<void> {
+        try {
+            await replayHistory(this._repo, HISTORY_BRANCH, { signal });
+        } catch (error) {
+            if (error instanceof CorruptVcsStoreError) return;
+            throw error;
+        }
+        throw new HistoryIntegrityError('The history database is readable now. Run the diagnostic again.');
     }
 }

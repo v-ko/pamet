@@ -112,16 +112,22 @@ def get_repo_settings(
     # Always use the canonical project_id when supplied by DSS, not whatever
     # "id" the on-disk V4 file might contain. Otherwise use the stored project_id.
     project_id = project_id if project_id is not None else data.get("project_id", "")
-    # The on-disk file may be raw project data (no type_name) from migrations
-    # or older code paths. Inject entity metadata so load_from_dict can
-    # deserialise it as a ProjectProperties entity.
-    data.update(
+    # Start from canonical model defaults so missing/partial on-disk properties.json
+    # files load cleanly under strict load_from_dict.
+    defaults = dump_to_dict(
+        ProjectProperties(
+            id=ProjectProperties.id_for_project(project_id),
+            project_id=project_id,
+        )
+    )
+    merged = {**defaults, **{k: v for k, v in data.items() if k in defaults}}
+    merged.update(
         type_name="ProjectProperties",
         parent_id="",
         id=ProjectProperties.id_for_project(project_id),
         project_id=project_id,
     )
-    return load_from_dict(data)
+    return load_from_dict(merged)
 
 
 def create_repo_settings(

@@ -1,9 +1,10 @@
 import { useEffect, useRef } from "react";
+import type { HistoryFixProposal } from "@/storage/HistoryAddon";
 import "@/views/dialogs/Dialog.css";
 
 /** Shows a proposed history fix with its full data. Nothing is written until Apply. */
 export function HistoryFixDialog({ proposal, onApply, onClose }: {
-    proposal: any;
+    proposal: HistoryFixProposal;
     onApply: () => void;
     onClose: () => void;
 }) {
@@ -19,9 +20,6 @@ export function HistoryFixDialog({ proposal, onApply, onClose }: {
             <div className="dialog-content">
                 <h3 className="dialog-title">Review history fix</h3>
                 <div>{proposal.description}</div>
-                <div className="dialog-hint">
-                    A backup of the history database is made before the fix is applied.
-                </div>
                 <textarea
                     className="dialog-textarea"
                     readOnly

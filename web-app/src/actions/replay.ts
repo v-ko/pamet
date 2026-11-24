@@ -1,7 +1,7 @@
 import { AppViewState } from "@/views/AppViewState";
 import { getLogger } from "sivkit/logging";
 import { action } from "sivkit/registries/Action";
-import { ReplayPanelViewState, CommitMarker, IntegrityOpState } from "@/views/replay/ReplayViewState";
+import { ReplayPanelViewState, CommitMarker } from "@/views/replay/ReplayViewState";
 import { BackupPanelViewState } from "@/views/replay/BackupViewState";
 import { PageViewState } from "@/views/page/PageViewState";
 import { Note } from "@/model/Note";
@@ -98,8 +98,8 @@ class ReplayActions {
     }
 
     @action({ issuer: 'service' })
-    setIntegrityOp(state: ReplayPanelViewState, op: IntegrityOpState) {
-        state.integrityOp = op;
+    setIndexLoadError(state: ReplayPanelViewState, message: string | null) {
+        state.indexLoadError = message;
     }
 
     @action({ issuer: 'service' })

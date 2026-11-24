@@ -47,7 +47,6 @@ class _Project:
     pfm: ProjectFolderManager | None = None
     history: FullChangeHistoryService | None = None
     backup_error: str | None = None
-    history_error: str | None = None
     close_callbacks: set[Callable[[], None]] = field(default_factory=set)
     pending_operations: set[asyncio.Task] = field(default_factory=set)
 
@@ -130,15 +129,8 @@ class DesktopStorageService:
                     if pfm
                     else None
                 ),
-                history_error=project.history_error,
             )
         )
-
-    def set_history_error(self, project_id: str, message: str | None) -> None:
-        project = self._projects.get(project_id)
-        if project is not None:
-            project.history_error = message
-            self._publish_project_state(project_id)
 
     @property
     def status(self) -> dict:

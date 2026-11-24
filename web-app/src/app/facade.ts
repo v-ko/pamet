@@ -733,17 +733,19 @@ export class PametFacade extends PametStore {
         const existing = this.appConfigStore.findOne({ id: UserSettings.SINGLETON_ID });
         if (existing) {
             const us = existing as UserSettings;
-            us.userId = userData.id;
-            us.userName = userData.name;
+            us.userId = userData.id ?? '';
+            us.userName = userData.name ?? '';
             us.projects = userData.projects ?? [];
             this.appConfigStore.updateOne(us);
         } else {
             const us = new UserSettings({
                 id: UserSettings.SINGLETON_ID,
                 parent_id: '',
-                userId: userData.id,
-                userName: userData.name,
+                userId: userData.id ?? '',
+                userName: userData.name ?? '',
                 projects: userData.projects ?? [],
+                themePreference: null,
+                scripts: {},
             });
             this.appConfigStore.insertOne(us);
         }
@@ -832,6 +834,7 @@ export class PametFacade extends PametStore {
             const mp = new DeviceState({
                 id: DeviceState.SINGLETON_ID,
                 parent_id: '',
+                deviceId: '',
                 recentProjects: projects,
             });
             this.appConfigStore.insertOne(mp);
@@ -875,10 +878,10 @@ export class PametFacade extends PametStore {
                 title: pp.title,
                 description: pp.description,
                 created: pp.created,
-                home_page_id: pp.homePageId,
+                home_page_id: pp.homePageId ?? undefined,
                 backups_enabled: pp.backupsEnabled,
                 record_all_changes: pp.recordAllChanges,
-                canvas_palette: pp.canvasPalette,
+                canvas_palette: pp.canvasPalette ?? undefined,
                 files_exclude: pp.filesExclude,
             };
         }
@@ -899,10 +902,10 @@ export class PametFacade extends PametStore {
             const pp = existing as ProjectProperties;
             pp.title = projectData.title;
             pp.description = projectData.description;
-            pp.homePageId = projectData.home_page_id;
+            pp.homePageId = projectData.home_page_id ?? null;
             pp.backupsEnabled = projectData.backups_enabled;
             pp.recordAllChanges = projectData.record_all_changes;
-            pp.canvasPalette = projectData.canvas_palette;
+            pp.canvasPalette = projectData.canvas_palette ?? null;
             pp.filesExclude = projectData.files_exclude;
             this.appConfigStore.updateOne(pp);
         } else {
@@ -913,10 +916,10 @@ export class PametFacade extends PametStore {
                 title: projectData.title,
                 description: projectData.description,
                 created: projectData.created,
-                home_page_id: projectData.home_page_id,
+                home_page_id: projectData.home_page_id ?? null,
                 backups_enabled: projectData.backups_enabled,
                 record_all_changes: projectData.record_all_changes,
-                canvas_palette: projectData.canvas_palette,
+                canvas_palette: projectData.canvas_palette ?? null,
                 files_exclude: projectData.files_exclude,
             });
             this.appConfigStore.insertOne(pp);

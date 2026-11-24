@@ -11,6 +11,7 @@ from fastapi import HTTPException, UploadFile
 from PySide6.QtWidgets import QApplication
 from sivkit.libs.model import dump_to_dict, load_from_dict
 from sivkit.storage.change import Change
+from sivkit.storage.commit import Commit
 from sivkit.storage.delta import Delta
 from sivkit.storage.fs import changes as file_changes
 
@@ -503,32 +504,30 @@ def test_project_teardown(dss, tmp_path, monkeypatch, backup_fails):
             monkeypatch.setattr(backup, "close", failed_flush)
 
         gate = WorkerGate()
-
-        def integrity(head, post, cancel):
-            gate.wait()
-            return {"total": 0, "problems": [], "proposal": None}
-
         history = dss.change_history_service("p")
-        monkeypatch.setattr(history, "_run_check", integrity)
+        append = history._append
+
+        def gated_append(commits):
+            gate.wait()
+            return append(commits)
+
+        monkeypatch.setattr(history, "_append", gated_append)
         changes = await routes.project_changes_stream("p")
-        progress = routes._start_integrity_run(
-            "p", lambda service, post: service.start_check([], post)
+        stream = asyncio.create_task(anext(changes.body_iterator))
+        appending = asyncio.create_task(
+            history.append([Commit("c1", "", "", 0, "test", {})])
         )
-        streams = [
-            asyncio.create_task(anext(response.body_iterator))
-            for response in (changes, progress)
-        ]
         await gate.started.wait()
 
         unloading = asyncio.create_task(dss.unload_project("p"))
-        for stream in streams:
-            with pytest.raises(StopAsyncIteration):
-                await stream
-        # Streams end promptly; the runtime stays alive until history finishes.
+        with pytest.raises(StopAsyncIteration):
+            await stream
+        # The stream ends promptly; the runtime stays alive until history finishes.
         assert not unloading.done()
         assert pfm.store.find_one(id=page.id) is not None
         gate.release.set()
         await unloading
+        assert await appending == "c1"
         assert list(pfm.store.find()) == []
         if not backup_fails:
             assert len(backup.recent_backups_for_page("page")) == 1
@@ -541,17 +540,19 @@ def test_backend_state_is_read_only_and_not_persisted(dss, tmp_path):
     async def check():
         await dss.load_project("p", tmp_path)
         try:
-            dss.set_history_error("p", "hash mismatch")
+            dss._projects["p"].backup_error = "backup denied"
+            dss._publish_project_state("p")
             state = dss.config_store.find_one(id="project-storage-state-p")
-            assert state.history_error == "hash mismatch"
+            assert state.backup["error"] == "backup denied"
             forged = state.copy()
-            forged.history_error = None
+            forged.backup = {**state.backup, "error": None}
             with pytest.raises(ValueError, match="read-only"):
                 dss.config_store.apply_delta(
                     Delta.from_changes([Change.update(state, forged)]), origin="remote"
                 )
             assert (
-                dss.config_store.find_one(id=state.id).history_error == "hash mismatch"
+                dss.config_store.find_one(id=state.id).backup["error"]
+                == "backup denied"
             )
             await dss._config_file_manager.flush()
             # Only actual configuration is persisted; no service state files.
