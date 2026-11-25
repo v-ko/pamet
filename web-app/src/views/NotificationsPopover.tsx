@@ -115,7 +115,7 @@ export const NotificationsPopover = observer(function NotificationsPopover({
                 <button
                   type="button"
                   className="notifications-link-btn"
-                  onClick={() => pamet.retrySave()}
+                  onClick={() => pamet.projectSyncService.retrySave()}
                 >
                   Retry Save
                 </button>

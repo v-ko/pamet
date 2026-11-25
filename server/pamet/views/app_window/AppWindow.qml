@@ -20,8 +20,39 @@ ApplicationWindow {
     property bool _isMax: root.visibility === Window.Maximized
     property int _grip: 5
 
+    // ── Native beforeunload close via WebEngineView.RequestClose ────
+    property bool _forceClosing: false
+    property bool _closingWindow: false
+
+    onClosing: function(close) {
+        if (root._forceClosing) return
+        if (webViewRepeater.count === 0) return
+        close.accepted = false
+        root._closingWindow = true
+        let v = webViewRepeater.itemAt(0)
+        if (v) v.triggerWebAction(WebEngineView.RequestClose)
+    }
+
     // Close window when last tab is closed
-    Connections { target: appState ?? null; function onClose_last_tab() { root.close() } }
+    Connections {
+        target: appState ?? null
+        function onClose_last_tab() {
+            root._forceClosing = true
+            root.close()
+        }
+    }
+
+    function requestCloseTab(index) {
+        root._closingWindow = false
+        let v = webViewRepeater.itemAt(index)
+        if (v) v.triggerWebAction(WebEngineView.RequestClose)
+        else backend.closeTab(index)
+    }
+
+    function requestCloseCurrentTab() {
+        if (!appState || appState.currentTabIndex < 0) return
+        root.requestCloseTab(appState.currentTabIndex)
+    }
 
     // Dynamic window title
     onTitleChanged: {}  // let binding do the work
@@ -150,7 +181,7 @@ ApplicationWindow {
                             icon.name: "window-close"; icon.color: palette.buttonText
                             anchors.right: parent.right; anchors.rightMargin: 4
                             anchors.verticalCenter: parent.verticalCenter
-                            onClicked: backend.closeTab(index)
+                            onClicked: root.requestCloseTab(index)
                             background: Rectangle {
                                 radius: 10
                                 color: closeBtn.hovered ? Qt.rgba(1, 0, 0, 0.15) : "transparent"
@@ -160,7 +191,7 @@ ApplicationWindow {
                         MouseArea {
                             anchors.fill: parent
                             acceptedButtons: Qt.MiddleButton
-                            onClicked: backend.closeTab(index)
+                            onClicked: root.requestCloseTab(index)
                         }
                     }
                 }
@@ -281,6 +312,20 @@ ApplicationWindow {
                         let tag = level === 0 ? "js:info" : level === 1 ? "js:warn" : "js:error"
                         console.log(tag + ": " + message)
                     }
+                    onWindowCloseRequested: {
+                        backend.closeTab(index)
+                        if (root._closingWindow && !root._forceClosing && webViewRepeater.count > 0) {
+                            let next = webViewRepeater.itemAt(0)
+                            if (next) next.triggerWebAction(WebEngineView.RequestClose)
+                        }
+                    }
+                    onJavaScriptDialogRequested: function(request) {
+                        if (request.type === JavaScriptDialogRequest.DialogTypeUnload) {
+                            // User may cancel a window-close sequence at this tab's prompt.
+                            // If they accept, onWindowCloseRequested continues closing.
+                            request.accepted = false
+                        }
+                    }
                 }
             }
         }
@@ -328,7 +373,7 @@ ApplicationWindow {
     }
 
     // ── Keyboard shortcuts ──────────────────────────────────────────
-    Shortcut { sequence: "Ctrl+W"; onActivated: backend.closeCurrentTab() }
+    Shortcut { sequence: "Ctrl+W"; onActivated: root.requestCloseCurrentTab() }
     Shortcut { sequence: "Ctrl+Shift+C"; onActivated: backend.toggleDevTools() }
     Shortcut { sequence: "Ctrl+Tab"; onActivated: backend.nextTab() }
     Shortcut { sequence: "Ctrl+Shift+Tab"; onActivated: backend.previousTab() }

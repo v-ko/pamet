@@ -69,13 +69,19 @@ export class OptimisticProjectSyncService {
         appActions.setSaveError(pamet.appViewState, null);
 
         this._beforeUnloadHandler = (e: BeforeUnloadEvent) => {
-            if (!this._unstagedChanges.isEmpty() ||
-                !this._stagedChanges.isEmpty() ||
-                !this._expectedDelta.isEmpty() || this._pendingCommit || this._hasSaveErrors()) {
+            if (this.hasUnsavedChanges()) {
                 e.preventDefault();
             }
         };
         window.addEventListener('beforeunload', this._beforeUnloadHandler);
+    }
+
+    hasUnsavedChanges(): boolean {
+        return !this._unstagedChanges.isEmpty() ||
+            !this._stagedChanges.isEmpty() ||
+            !this._expectedDelta.isEmpty() ||
+            !!this._pendingCommit ||
+            this._hasSaveErrors();
     }
 
     get uncommittedDelta(): Delta {

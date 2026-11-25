@@ -272,10 +272,6 @@ export class PametFacade extends PametStore {
         return this._projectSyncService;
     }
 
-    retrySave(): boolean {
-        return this._projectSyncService?.retrySave() ?? false;
-    }
-
     get storageService() {
         if (!this._storageService) {
             throw Error('Storage service not set');

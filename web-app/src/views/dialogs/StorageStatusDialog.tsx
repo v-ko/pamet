@@ -131,7 +131,7 @@ export const StorageStatusDialog = observer(function StorageStatusDialog({ state
             <button
               type="button"
               className="btn"
-              onClick={() => pamet.retrySave()}
+              onClick={() => pamet.projectSyncService.retrySave()}
               title="Retry saving pending changes to disk."
             >
               Retry Save
