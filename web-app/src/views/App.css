@@ -71,3 +71,12 @@ a.App {
   inset: 0;
   z-index: var(--z-menu-backdrop);
 }
+
+.icon-spin {
+  animation: pamet-icon-spin 1s linear infinite;
+}
+
+@keyframes pamet-icon-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}

@@ -62,6 +62,7 @@ export type FixStage =
 
 export interface HistoryState {
     recording: 'off' | 'checking' | 'recording';
+    checkProgress?: { done: number; total: number } | null;
     problem: HistoryProblem | null;
     diagnostic: DiagnosticStage;
     fix: FixStage;
@@ -283,7 +284,7 @@ export class HistoryAddon implements StorageAddon {
      * hash: replay strictly and append one History patch for the difference.
      */
     private async _startRecording(): Promise<void> {
-        this._setState({ recording: 'checking' });
+        this._setState({ recording: 'checking', checkProgress: null });
         const repo = this._psm.onDeviceRepo;
         try {
             const graph = await this._repo.getCommitGraph();
@@ -299,7 +300,11 @@ export class HistoryAddon implements StorageAddon {
             });
             this._headId = headId;
             if (storedHash !== project.hash) {
-                const replay = await replayHistory(this._repo, HISTORY_BRANCH, { graph, signal: this._disposeAbort.signal });
+                const replay = await replayHistory(this._repo, HISTORY_BRANCH, {
+                    graph,
+                    signal: this._disposeAbort.signal,
+                    onProgress: (done, total) => this._setState({ checkProgress: { done, total } }),
+                });
                 if (replay.error) throw new HistoryIntegrityError(replay.error);
                 if (replay.mismatches.size) {
                     this._setState({ problem: {
@@ -319,7 +324,11 @@ export class HistoryAddon implements StorageAddon {
                 }
             }
             // A disable during the check leaves recording off.
-            if (this._state.recording === 'checking') this._setState({ recording: 'recording' });
+            if (this._state.recording === 'checking') {
+                this._setState({ recording: 'recording', checkProgress: null });
+            } else {
+                this._setState({ checkProgress: null });
+            }
         } catch (error) {
             this._recordingRequested = false;
             this._queue = [];
@@ -327,6 +336,7 @@ export class HistoryAddon implements StorageAddon {
             log.error('History check failed', error);
             this._setState({
                 recording: 'off',
+                checkProgress: null,
                 problem: { message: `History check failed: ${errorMessage(error)}`, source: 'startup', at: Date.now() },
             });
         }

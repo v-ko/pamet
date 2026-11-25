@@ -154,7 +154,8 @@ export enum PametTabIndex {
     Panel_Debug = 110,
     Panel_Help = 111,
     Panel_PageProperties = 112,
-    Panel_Account = 113,
+    Panel_Notifications = 113,
+    Panel_Account = 114,
 }
 
 // Media related

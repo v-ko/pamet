@@ -12,6 +12,8 @@ import Panel from "@/views/Panel";
 import shareIconUrl from "@/resources/icons/share-2.svg";
 import accountCircleIconUrl from "@/resources/icons/account-circle.svg";
 import helpCircleIconUrl from "@/resources/icons/help-circle.svg";
+import notificationIconUrl from "@/resources/icons/notification-3-line.svg";
+import loaderIconUrl from "@/resources/icons/loader-4-line.svg";
 import { confirmPageDeletion } from "@/app/commands";
 import { commands } from "@/app/commands";
 import { pageActions } from "@/actions/page";
@@ -39,6 +41,7 @@ import { BackupsPane } from "@/views/replay/BackupsPane";
 import { PametTabIndex } from "@/app/constants";
 import Menu, { MenuItem } from "@/views/menu/Menu";
 import { StorageStatusDialog } from "@/views/dialogs/StorageStatusDialog";
+import { NotificationsPopover } from "@/views/NotificationsPopover";
 
 let log = getLogger("App");
 
@@ -50,7 +53,22 @@ const WebApp = observer(({ state }: { state: AppViewState }) => {
   const [debugInfoModalOpen, setDebugInfoModalOpen] = useState(false);
   const [showLoadingDialog, setShowLoadingDialog] = useState(false);
   const [mainMenuPos, setMainMenuPos] = useState<{ x: number, y: number } | null>(null);
+  const [notificationsAnchor, setNotificationsAnchor] = useState<{ right: number, top: number } | null>(null);
+  const [showActivitySpinner, setShowActivitySpinner] = useState(false);
   const [seenErrors, setSeenErrors] = useState<string[]>([]);
+
+  const backgroundTasks = state.backgroundTasks;
+  const hasBackgroundTasks = backgroundTasks.length > 0;
+
+  // Delay swapping bell -> spinner by 400ms so brief operations don't flicker.
+  useEffect(() => {
+    if (!hasBackgroundTasks) {
+      setShowActivitySpinner(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowActivitySpinner(true), 400);
+    return () => clearTimeout(timer);
+  }, [hasBackgroundTasks]);
 
   // Change the title when the current page changes
   useEffect(() => {
@@ -337,12 +355,59 @@ const WebApp = observer(({ state }: { state: AppViewState }) => {
           >{currentPageVS ? currentPageVS.page().name : '(no page open)'}</button>
           <VerticalSeparator />
           <button
+            className="panel-button panel-button-with-badge"
+            title={
+              backgroundTasks.length === 1
+                ? `${backgroundTasks[0].label}${
+                    backgroundTasks[0].progress && backgroundTasks[0].progress.total > 0
+                      ? ` (${backgroundTasks[0].progress.done.toLocaleString()} / ${backgroundTasks[0].progress.total.toLocaleString()})`
+                      : '…'
+                  }`
+                : backgroundTasks.length > 1
+                  ? `${backgroundTasks.length} background tasks running`
+                  : 'Notifications'
+            }
+            tabIndex={PametTabIndex.Panel_Notifications}
+            onClick={(e) => {
+              if (notificationsAnchor) {
+                setNotificationsAnchor(null);
+                return;
+              }
+              setSeenErrors(storageErrors);
+              const target = e.currentTarget as HTMLElement;
+              const panel = target.closest('.panel') as HTMLElement | null;
+              const r = (panel ?? target).getBoundingClientRect();
+              setNotificationsAnchor({
+                right: Math.max(8, window.innerWidth - r.right),
+                top: r.bottom + 6,
+              });
+            }}
+          >
+            <img
+              src={showActivitySpinner ? loaderIconUrl : notificationIconUrl}
+              alt={showActivitySpinner ? "Background activity" : "Notifications"}
+              className={showActivitySpinner ? "icon-spin" : undefined}
+            />
+            {(storageDegraded || hasUnseenErrors) && (
+              <span className="status-badge" />
+            )}
+          </button>
+          <VerticalSeparator />
+          <button
             className="panel-button"
             onClick={() => alert('Login / Sign up — not yet implemented')}
             title="Login/Sign up"
             tabIndex={PametTabIndex.Panel_Account}
           ><img src={accountCircleIconUrl} alt="Login/Sign up" /></button>
         </Panel>
+
+        {notificationsAnchor && (
+          <NotificationsPopover
+            state={state}
+            anchor={notificationsAnchor}
+            onClose={() => setNotificationsAnchor(null)}
+          />
+        )}
 
         {/* Global search sidebar */}
         {state.globalSearchViewState &&

@@ -15,6 +15,14 @@ import { StorageProxyState, createInitialStorageProxyState } from "sivkit/storag
 import { ThemePreference, ThemeMode } from "@/app/theme";
 import { ReplayPanelViewState } from "@/views/replay/ReplayViewState";
 import { BackupPanelViewState } from "@/views/replay/BackupViewState";
+import type { HistoryState } from "@/storage/HistoryAddon";
+
+export interface BackgroundTask {
+  id: string;
+  label: string;
+  progress?: { done: number; total: number };
+  cancellable?: boolean;
+}
 
 
 export enum AppDialogMode {
@@ -86,6 +94,38 @@ export class AppViewState {
     return this.storageState.saveStatus;
   }
 
+  get backgroundTasks(): BackgroundTask[] {
+    const tasks: BackgroundTask[] = [];
+    const project = this.currentStorageProject;
+    if (project?.phase === 'loading' || this.storageState.service.projectPhase === 'attaching') {
+      tasks.push({ id: 'project-load', label: 'Loading project' });
+    }
+    const historyState = this.storageState.service.addonStates.HistoryAddon as HistoryState | undefined;
+    if (historyState?.recording === 'checking') {
+      tasks.push({
+        id: 'history-check',
+        label: 'Verifying history',
+        progress: historyState.checkProgress ?? undefined,
+      });
+    }
+    if (historyState?.diagnostic.kind === 'running') {
+      tasks.push({
+        id: 'history-diagnostic',
+        label: 'Checking history integrity',
+        progress: { done: historyState.diagnostic.done, total: historyState.diagnostic.total },
+        cancellable: true,
+      });
+    }
+    if (historyState?.fix.kind === 'applying') {
+      tasks.push({
+        id: 'history-fix',
+        label: 'Applying history fix',
+        progress: { done: historyState.fix.done, total: historyState.fix.total },
+      });
+    }
+    return tasks;
+  }
+
   get storageErrors(): string[] {
     const project = this.currentStorageProject;
     const historyState = this.storageState.service.addonStates.HistoryAddon as
@@ -151,6 +191,7 @@ export class AppViewState {
       storageState: observable,
       currentStorageProject: computed,
       saveStatus: computed,
+      backgroundTasks: computed,
       storageErrors: computed,
       pageError: observable,
       projectError: observable,
