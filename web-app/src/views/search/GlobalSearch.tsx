@@ -9,11 +9,12 @@ import { Point2D } from 'sivkit/primitives/Point2D';
 import { PametRoute } from '@/services/routing/PametRoute';
 import { PageAnimation } from '@/views/page/render-utils';
 import { SEARCH_RESULT_ANIMATION_TIME } from '@/app/constants';
+import type { HighlightSegment } from '@/services/SearchService';
 
 interface SearchResultItem {
     id: string;
     type: 'note';
-    title: string;
+    titleSegments: HighlightSegment[];
     pageId: string;
     pageName: string;
 }
@@ -57,7 +58,9 @@ export const GlobalSearch: React.FC<GlobalSearchProps> = observer(({ state }) =>
                 searchResults.push({
                     id: result.id,
                     type: 'note',
-                    title: result.highlight || note.text || 'Untitled Note',
+                    titleSegments: result.segments.length > 0
+                        ? result.segments
+                        : [{ text: note.text || 'Untitled Note', match: false }],
                     pageId: note.page_id,
                     pageName: pageName
                 });
@@ -203,10 +206,11 @@ export const GlobalSearch: React.FC<GlobalSearchProps> = observer(({ state }) =>
                             }}
                             onMouseEnter={() => setSelectedIndex(index)}
                         >
-                            <div
-                                className="global-search-result-title"
-                                dangerouslySetInnerHTML={{ __html: result.title }}
-                            />
+                            <div className="global-search-result-title">
+                                {result.titleSegments.map((seg, i) =>
+                                    seg.match ? <mark key={i}>{seg.text}</mark> : <React.Fragment key={i}>{seg.text}</React.Fragment>
+                                )}
+                            </div>
                             <div className="global-search-result-page">
                                 in {result.pageName}
                             </div>

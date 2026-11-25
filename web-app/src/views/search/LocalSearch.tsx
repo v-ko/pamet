@@ -8,11 +8,12 @@ import { pageActions } from '@/actions/page';
 import { Point2D } from 'sivkit/primitives/Point2D';
 import { PageAnimation } from '@/views/page/render-utils';
 import { SEARCH_RESULT_ANIMATION_TIME } from '@/app/constants';
+import type { HighlightSegment } from '@/services/SearchService';
 
 interface SearchResultItem {
     id: string;
     type: 'note';
-    title: string;
+    titleSegments: HighlightSegment[];
     snippet?: string;
 }
 
@@ -55,7 +56,9 @@ export const LocalSearch: React.FC<LocalSearchProps> = observer(({ state }) => {
                 searchResults.push({
                     id: result.id,
                     type: 'note',
-                    title: result.highlight || note.text || 'Untitled Note', // Use highlighted content as title
+                    titleSegments: result.segments.length > 0
+                        ? result.segments
+                        : [{ text: note.text || 'Untitled Note', match: false }],
                     snippet: note.content.url ? `URL: ${note.content.url}` : undefined
                 });
             }
@@ -181,10 +184,11 @@ export const LocalSearch: React.FC<LocalSearchProps> = observer(({ state }) => {
                             }}
                             onMouseEnter={() => setSelectedIndex(index)}
                         >
-                            <div
-                                className="local-search-result-title"
-                                dangerouslySetInnerHTML={{ __html: result.title }}
-                            />
+                            <div className="local-search-result-title">
+                                {result.titleSegments.map((seg, i) =>
+                                    seg.match ? <mark key={i}>{seg.text}</mark> : <React.Fragment key={i}>{seg.text}</React.Fragment>
+                                )}
+                            </div>
                             {result.snippet && (
                                 <div className="local-search-result-snippet">{result.snippet}</div>
                             )}

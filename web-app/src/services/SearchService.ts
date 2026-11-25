@@ -6,6 +6,41 @@ import slugify from 'slugify';
 
 const log = getLogger('SearchService');
 
+export interface HighlightSegment {
+    text: string;
+    match: boolean;
+}
+
+const HIGHLIGHT_START = '\uE000';
+const HIGHLIGHT_END = '\uE001';
+
+/** Split FlexSearch marker-wrapped text into plain/matched segments for safe React rendering. */
+export function parseHighlightSegments(marked: string): HighlightSegment[] {
+    const segments: HighlightSegment[] = [];
+    let pos = 0;
+    while (pos < marked.length) {
+        const start = marked.indexOf(HIGHLIGHT_START, pos);
+        if (start === -1) {
+            segments.push({ text: marked.slice(pos), match: false });
+            break;
+        }
+        if (start > pos) {
+            segments.push({ text: marked.slice(pos, start), match: false });
+        }
+        const end = marked.indexOf(HIGHLIGHT_END, start + 1);
+        if (end === -1) {
+            segments.push({ text: marked.slice(start + 1), match: false });
+            break;
+        }
+        const matchText = marked.slice(start + 1, end);
+        if (matchText) {
+            segments.push({ text: matchText, match: true });
+        }
+        pos = end + 1;
+    }
+    return segments;
+}
+
 export interface NoteSearchResult {
     id: string;
     parentId: string;
@@ -207,9 +242,9 @@ export class SearchService {
     }
 
     /**
-     * Search notes with highlighting support
+     * Search notes with highlighting support (returns safe plain/matched segments, never raw HTML).
      */
-    searchNotes(query: string, filter?: NotesSearchFilter, limit: number = 50): Array<{ id: string, highlight: string }> {
+    searchNotes(query: string, filter?: NotesSearchFilter, limit: number = 50): Array<{ id: string, segments: HighlightSegment[] }> {
         if (!this._notesIndex || !this._isInitialized) {
             log.warning('Notes index not initialized, returning empty results');
             return [];
@@ -222,7 +257,7 @@ export class SearchService {
             suggest: true,
             enrich: true, // Need enriched results for highlighting
             highlight: {
-                template: '<mark>$1</mark>', // Use <mark> tag for highlighting
+                template: `${HIGHLIGHT_START}$1${HIGHLIGHT_END}`,
                 boundary: 200, // Limit total length to keep snippets reasonable
                 merge: true // Merge consecutive matches
             }
@@ -236,7 +271,7 @@ export class SearchService {
         const results = this._notesIndex.search(query, searchOptions);
 
         // Extract highlighted results from Document search results
-        const highlightedResults: Array<{ id: string, highlight: string }> = [];
+        const highlightedResults: Array<{ id: string, segments: HighlightSegment[] }> = [];
 
         if (!Array.isArray(results)) {
             log.warning('Unexpected search results format:', results);
@@ -257,7 +292,7 @@ export class SearchService {
                 }
                 highlightedResults.push({
                     id: String(resultItem.id),
-                    highlight: String(resultItem.highlight)
+                    segments: parseHighlightSegments(String(resultItem.highlight)),
                 });
             }
         }
@@ -279,7 +314,7 @@ export class SearchService {
             parts.push(note.content.url);
         }
 
-        return parts.join('\n'); // Separate text and URL with newline
+        return parts.join('\n').replace(/[\uE000\uE001]/g, '');
     }
 
     /**
