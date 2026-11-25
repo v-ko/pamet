@@ -13,7 +13,7 @@ import logging
 from collections.abc import Callable
 from pathlib import Path
 
-from sivkit.libs.model import load_from_dict
+from sivkit.libs.model import UnknownFieldBuffer, dump_to_dict, load_from_dict
 from sivkit.storage.delta import Delta
 from sivkit.storage.fs.ops import Conflict
 from sivkit.storage.in_memory_store import InMemoryStore
@@ -25,7 +25,7 @@ from pamet.desktop_app.config import (
     get_repo_settings,
     write_config_file,
 )
-from pamet.model.config import ProjectProperties
+from pamet.model.config import DeviceState, ProjectProperties, UserSettings
 from pamet.model.service_state import is_service_state_id
 
 log = logging.getLogger(__name__)
@@ -55,6 +55,7 @@ class ConfigFileManager:
         self._on_state_changed = on_state_changed
         self._lock = asyncio.Lock()
         self._pending: dict[asyncio.Task[None], str] = {}
+        self._unknown_fields = UnknownFieldBuffer()
         self._closed = False
 
     def on_changes(self, delta: Delta, origin: str | None = None) -> None:
@@ -71,6 +72,7 @@ class ConfigFileManager:
             if self._closed:
                 raise RuntimeError("Config file manager is closed")
             if change.is_delete():
+                self._unknown_fields.drop(entity_id)
                 data = None
             else:
                 entity = self._store.find_one(id=entity_id)
@@ -78,7 +80,7 @@ class ConfigFileManager:
                     raise RuntimeError(
                         f"Entity {entity_id} not found in store after on_changes fired"
                     )
-                data = config_bytes(entity)
+                data = config_bytes(entity, unknown_buffer=self._unknown_fields)
             task = asyncio.create_task(self._write_file(entity_id, path, data))
             self._pending[task] = entity_id
             task.add_done_callback(self._write_finished)
@@ -130,9 +132,9 @@ class ConfigFileManager:
                 raise ValueError(
                     f"Expected dict in config file {path}, got {type(data).__name__}"
                 )
-            data["id"] = entity_id
-            data.setdefault("parent_id", "")
-            entity = load_from_dict(data)
+            entity = _normalize_config_entity(
+                data, entity_id, unknown_buffer=self._unknown_fields
+            )
             if store.find_one(id=entity.id):
                 store.update_one(entity)
             else:
@@ -154,7 +156,9 @@ class ConfigFileManager:
         path = self._resolve_path(f"project-props-{project_id}")
         if path is None or not path.exists():
             return
-        entity = get_repo_settings(path.parent.parent, project_id)
+        entity = get_repo_settings(
+            path.parent.parent, project_id, unknown_buffer=self._unknown_fields
+        )
         if store.find_one(id=entity.id):
             store.update_one(entity)
         else:
@@ -192,6 +196,42 @@ class ConfigFileManager:
 # -- Standalone helpers (no store required) --------------------------------
 
 
+def _normalize_config_entity(
+    data: dict,
+    entity_id: str,
+    *,
+    unknown_buffer: UnknownFieldBuffer | None = None,
+):
+    """Merge partial/older on-disk config JSON onto canonical model defaults."""
+    if entity_id == "user-settings":
+        defaults = dump_to_dict(UserSettings(id=entity_id))
+    elif entity_id == "device-state":
+        defaults = dump_to_dict(DeviceState(id=entity_id))
+    else:
+        defaults = None
+    if defaults is not None:
+        if unknown_buffer is not None:
+            merged = {**defaults, **data}
+        else:
+            merged = {**defaults, **{k: v for k, v in data.items() if k in defaults}}
+        merged["id"] = entity_id
+        merged["parent_id"] = ""
+        merged["type_name"] = defaults["type_name"]
+        return (
+            unknown_buffer.load(merged)
+            if unknown_buffer is not None
+            else load_from_dict(merged)
+        )
+    normalized = dict(data)
+    normalized["id"] = entity_id
+    normalized.setdefault("parent_id", "")
+    return (
+        unknown_buffer.load(normalized)
+        if unknown_buffer is not None
+        else load_from_dict(normalized)
+    )
+
+
 def _read_config_entity(path: Path, entity_id: str):
     """Read a config entity from a JSON file. Returns None if missing."""
     if not path.exists():
@@ -199,15 +239,7 @@ def _read_config_entity(path: Path, entity_id: str):
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         return None
-    data["id"] = entity_id
-    data.setdefault("parent_id", "")
-    if "type_name" not in data:
-        # Infer type from entity_id convention
-        if entity_id == "user-settings":
-            data["type_name"] = "UserSettings"
-        elif entity_id == "device-state":
-            data["type_name"] = "DeviceState"
-    return load_from_dict(data)
+    return _normalize_config_entity(data, entity_id)
 
 
 def _write_config_entity(path: Path, entity) -> None:

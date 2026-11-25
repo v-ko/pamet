@@ -47,6 +47,7 @@ export class OptimisticProjectSyncService {
     private _expectedDelta: Delta = new Delta({});
 
     private _requestError: string | null = null;
+    private _pausedOnError = false;
     private _pendingCommit: Promise<boolean> | null = null;
     private _closing = false;
     private _disposed = false;
@@ -146,7 +147,38 @@ export class OptimisticProjectSyncService {
         this._unstagedChanges = new Delta({});
         if (actionName) this._stagedActionNames.push(actionName);
 
-        this._scheduleFlush();
+        // A new user edit merges onto any retained failed delta and resumes flushing.
+        this._pausedOnError = false;
+        if (!this._pendingCommit && this._stagedChanges.isEmpty()) {
+            // The new edit cancelled out the retained failed delta (e.g. undo or deleting the rejected draft).
+            this._stagedActionNames = [];
+            this._clearRequestError();
+        } else {
+            this._scheduleFlush();
+        }
+        this._updateSaveStatus();
+        return true;
+    }
+
+    /** User-invoked retry for a failed save. Flushes retained changes immediately. */
+    retrySave(): boolean {
+        if (this._disposed || this._closing) {
+            return false;
+        }
+        if (!this._unstagedChanges.isEmpty()) {
+            this._stagedChanges.mergeWithPriority(this._unstagedChanges);
+            this._unstagedChanges = new Delta({});
+        }
+        if (this._stagedChanges.isEmpty() && !this._pendingCommit) {
+            return false;
+        }
+        this._pausedOnError = false;
+        this._clearRequestError();
+        if (this._flushTimer !== null) {
+            clearTimeout(this._flushTimer);
+            this._flushTimer = null;
+        }
+        this._flushStaged();
         this._updateSaveStatus();
         return true;
     }
@@ -164,7 +196,7 @@ export class OptimisticProjectSyncService {
     }
 
     private _flushStaged() {
-        if (this._disposed || this._stagedChanges.isEmpty()) {
+        if (this._disposed || this._pausedOnError || this._stagedChanges.isEmpty()) {
             return;
         }
         if (this._pendingCommit) {
@@ -181,11 +213,24 @@ export class OptimisticProjectSyncService {
 
         const pendingCommit = this._storageService.commit(this._projectId, delta.data, actionNames.join(', ') || 'Auto-commit')
             .then((result) => {
-                const appliedDeltaData = result.commit.delta_data;
-                const failed = result.domainSaveResult?.ok === false;
-                if (failed && !result.domainSaveResult?.reported && !this._disposed) {
-                    this._recordRequestError(result.domainSaveResult?.message ?? 'Save failed');
+                if (!this._disposed) {
+                    this._clearRequestError();
                 }
+                if (!result.commit) {
+                    // All changes in this delta conflicted and were skipped.
+                    // Revert the unapplied delta locally so a late-arriving conflicting
+                    // repoUpdate does not collide with it in this._store.
+                    if (this._expectedDelta === expected) {
+                        this._expectedDelta.mergeWithPriority(delta.reversed());
+                        this._revertSkippedLocalDelta(delta);
+                    }
+                    log.warning('Auto-commit skipped all conflicting local changes.', {
+                        projectId: this._projectId,
+                        delta: delta.data,
+                    });
+                    return true;
+                }
+                const appliedDeltaData = result.commit.delta_data;
                 const unappliedDelta = delta.copy();
                 unappliedDelta.mergeWithPriority(new Delta(appliedDeltaData).reversed());
                 if (!unappliedDelta.isEmpty()) {
@@ -196,36 +241,45 @@ export class OptimisticProjectSyncService {
                         commit: result.commit,
                     });
                 }
-                return !failed;
+                return true;
             })
             .catch((error) => {
                 if (this._disposed) {
                     log.error('Save failed after the project was closed', { error, delta: delta.data });
                     return false;
                 }
-                // Removal discards local work; other failures remain visible.
+                // Removal discards local work; other failures remain visible and retained for Retry.
                 if (error?.name === 'ProjectStorageLifecycleError' &&
                     !pamet.trackedProjects().some(project => project.id === this._projectId)) {
                     this._stopForRemoval();
                     return false;
                 }
-                log.error('Save failed; the delta will not be resent.', {
+                log.error('Save failed; retaining changes for retry or subsequent edit.', {
                     error,
                     projectId: this._projectId,
                     delta: delta.data,
                 });
 
+                // Prepend the failed delta back into _stagedChanges without reverting UI.
+                const retained = delta.copy();
+                retained.mergeWithPriority(this._stagedChanges);
+                this._stagedChanges = retained;
+                this._stagedActionNames = [...actionNames, ...this._stagedActionNames];
+
                 // A repo update replaces this accumulator after reconciliation.
                 if (this._expectedDelta === expected) {
                     this._expectedDelta.mergeWithPriority(delta.reversed());
                 }
+                this._pausedOnError = true;
                 this._recordRequestError(error instanceof Error ? error.message : String(error));
                 return false;
             })
             .finally(() => {
                 this._pendingCommit = null;
                 if (!this._disposed && !this._closing) {
-                    this._flushStaged();
+                    if (!this._pausedOnError) {
+                        this._flushStaged();
+                    }
                     this._updateSaveStatus();
                 }
             });
@@ -235,9 +289,20 @@ export class OptimisticProjectSyncService {
     }
 
     private _recordRequestError(message: string) {
-        // An unrelated successful edit cannot recover a rejected/unknown save.
         this._requestError = message;
         appActions.setSaveError(pamet.appViewState, message);
+    }
+
+    private _clearRequestError() {
+        if (this._requestError !== null) {
+            this._requestError = null;
+            appActions.setSaveError(pamet.appViewState, null);
+        }
+    }
+
+    @action({ name: 'revertSkippedLocalDelta', issuer: 'service' })
+    private _revertSkippedLocalDelta(delta: Delta) {
+        this._store.applyDelta(delta.reversed(), 'remote', true);
     }
 
     private _hasSaveErrors(): boolean {
@@ -286,7 +351,7 @@ export class OptimisticProjectSyncService {
     }
 
     private async _drain(): Promise<CloseOutcome> {
-        while (this._pendingCommit || !this._stagedChanges.isEmpty()) {
+        while (this._pendingCommit || (!this._pausedOnError && !this._stagedChanges.isEmpty())) {
             if (this._disposed) return 'timed out';
             if (this._pendingCommit) {
                 if (!await this._pendingCommit) return 'failed';
@@ -295,7 +360,7 @@ export class OptimisticProjectSyncService {
             // Closing doesn't wait for the repo update, only for the request
             this._flushStaged();
         }
-        return this._hasSaveErrors() ? 'failed' : 'completed';
+        return this._hasSaveErrors() || this._pausedOnError ? 'failed' : 'completed';
     }
 
     private _dispose() {

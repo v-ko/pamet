@@ -32,6 +32,10 @@ from pamet.services.project_sync.project_folder_manager import (
 )
 from pamet.services.rest_api.routes import desktop as routes
 from pamet.storage import file_storage_adapter as media
+from pamet.storage.canvas_html import (
+    dump_canvas_html,
+    read_canvas_file as read_raw_canvas_html,
+)
 from pamet.storage.canvas_writes import SaveRejected
 from pamet.storage.service_utils import read_canvas_file
 
@@ -643,6 +647,78 @@ def test_config_error_state_clears_only_the_recovered_entity(
         dss.config_store.update_one(props)
         await manager.flush()
         assert dss.config_store.find_one(id="desktop-storage-state").config_errors == {}
+        await dss.close()
+
+    run(check())
+
+
+def test_unknown_fields_preserved_across_canvas_and_config_round_trips(
+    dss, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(storage, "scan_project", scan_project)
+    page = Page(path="page.canvas.html")
+    note = CardNote(parent_id=page.id, content={"text": "hello"})
+
+    # Write a canvas file with extra unknown top-level keys on both page and note,
+    # plus a properties.json with an extra unknown key.
+    page_dict = {**dump_to_dict(page), "plugin_page_flag": True}
+    page_dict.pop("path", None)
+    page_dict["notes"] = [{**dump_to_dict(note), "plugin_note_tag": "ext-v2"}]
+    page_dict["arrows"] = []
+    (tmp_path / "page.canvas.html").write_text(
+        dump_canvas_html(page_dict),
+        encoding="utf-8",
+    )
+    (tmp_path / ".pamet").mkdir()
+    (tmp_path / ".pamet" / "properties.json").write_text(
+        json.dumps({"title": "My Proj", "future_setting": 42}),
+        encoding="utf-8",
+    )
+
+    async def check():
+        await dss.load_project("p", tmp_path)
+        pfm = dss.project_folder_manager("p")
+
+        # Unknown fields are buffered at the boundary, not inside the strict store.
+        loaded_note = pfm.store.find_one(id=note.id)
+        assert loaded_note is not None
+        assert "plugin_note_tag" not in dump_to_dict(loaded_note)
+
+        # Editing and saving preserves unknown keys on both page and note.
+        edited = loaded_note.copy()
+        edited.content = {**edited.content, "text": "updated"}
+        await routes.apply_changes(
+            "p",
+            _schema_request(),
+            {
+                "delta": Delta.from_changes(
+                    [Change.update(loaded_note, edited)]
+                ).asdict()
+            },
+        )
+        raw_canvas = read_raw_canvas_html(tmp_path / "page.canvas.html")
+        assert raw_canvas["plugin_page_flag"] is True
+        assert raw_canvas["notes"][0]["content"]["text"] == "updated"
+        assert raw_canvas["notes"][0]["plugin_note_tag"] == "ext-v2"
+
+        # Editing ProjectProperties preserves unknown keys in properties.json.
+        props = dss.config_store.find_one(id="project-props-p")
+        props.title = "Renamed"
+        dss.config_store.update_one(props)
+        await dss._config_file_manager.flush()
+        raw_props = json.loads(
+            (tmp_path / ".pamet" / "properties.json").read_text(encoding="utf-8")
+        )
+        assert raw_props["title"] == "Renamed"
+        assert raw_props["future_setting"] == 42
+
+        # Deleting the note drops its buffered unknown fields.
+        await routes.apply_changes(
+            "p",
+            _schema_request(),
+            {"delta": Delta.from_changes([Change.delete(edited)]).asdict()},
+        )
+        assert pfm.unknown_fields.get(note.id) == {}
         await dss.close()
 
     run(check())

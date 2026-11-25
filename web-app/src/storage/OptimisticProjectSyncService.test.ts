@@ -2,8 +2,13 @@ import { AppViewState } from '@/views/AppViewState';
 import { Delta } from 'sivkit/model/Delta';
 import { Change } from 'sivkit/model/Change';
 import { InMemoryStore } from 'sivkit/storage/domain-store/InMemoryStore';
+import { InMemoryAsyncStore } from 'sivkit/storage/domain-store/AsyncStore';
 import { StorageServiceProxy } from 'sivkit/storage/management/StorageServiceProxy';
+import type { ProjectStorageManager } from 'sivkit/storage/management/ProjectStorageManager';
+import { SyncRejectedError } from 'sivkit/storage/sync/SyncedStore';
 import { Page } from '@/model/Page';
+import { CardNote } from '@/model/CardNote';
+import { DesktopStorageAddon } from './DesktopStorageAddon';
 import { OptimisticProjectSyncService } from './OptimisticProjectSyncService';
 import { pamet } from '@/app/facade';
 import { appActions } from '@/actions/app';
@@ -232,4 +237,125 @@ test('serializes commits and preserves newer local edits during reconciliation',
         jest.clearAllTimers();
         jest.useRealTimers();
     }
+});
+
+test('rejected create retains draft, merges rename into valid CREATE, and file_save_error recovers via retrySave', async () => {
+    jest.useFakeTimers();
+    (pamet.trackedProjects as jest.Mock).mockReturnValue([{ id: 'p1' }]);
+    const store = new InMemoryStore();
+    const commit = jest.fn();
+    const service = new OptimisticProjectSyncService(store, storageProxy({ commit }), 'p1', 'main');
+    const logError = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+        // 1. Rejected create (illegal filename): UI keeps draft, status is error, no auto-retry.
+        const bad = new Page({ id: 'p-new', parent_id: '', path: 'a:b.canvas.html', created: '', modified: '' });
+        store.insertOne(bad);
+        commit.mockRejectedValueOnce(new SyncRejectedError('Illegal character ":"', 'rejected'));
+        service.trackDelta(Delta.fromChanges([Change.create(bad)]));
+        service.saveUncommittedChanges('create page');
+        await jest.advanceTimersByTimeAsync(100);
+        expect(commit).toHaveBeenCalledTimes(1);
+        expect(store.findOne({ id: 'p-new' })).toBeDefined();
+        expect(pamet.appViewState.storageState.saveError).toContain('Illegal character');
+        expect(pamet.appViewState.storageState.saveStatus).toBe('error');
+
+        // 2. Fixing the page name merges onto retained CREATE(bad) -> CREATE(good) and retries automatically.
+        const good = bad.copy();
+        good.path = 'valid.canvas.html';
+        store.updateOne(good);
+        commit.mockImplementationOnce(async (_pid, deltaData) => ({
+            type: 'commit',
+            commit: { id: 'c1', parent_id: '', message: 'ok', timestamp: 1, snapshot_hash: 'h1', delta_data: deltaData },
+        }));
+        service.trackDelta(Delta.fromChanges([Change.update(bad, good)]));
+        service.saveUncommittedChanges('rename page');
+        await jest.advanceTimersByTimeAsync(100);
+        expect(commit).toHaveBeenCalledTimes(2);
+        const mergedCreate = new Delta(commit.mock.calls[1][1]).change('p-new');
+        expect(mergedCreate?.isCreate()).toBe(true);
+        expect((mergedCreate?.forwardComponent as any).path).toBe('valid.canvas.html');
+        expect(pamet.appViewState.storageState.saveError).toBeNull();
+        expect(pamet.appViewState.storageState.saveStatus).toBe('saved');
+
+        // 3. Transient file_save_error retains edit and succeeds on user-invoked retrySave().
+        const edited = good.copy();
+        edited.modified = 'v2';
+        store.updateOne(edited);
+        commit.mockRejectedValueOnce(new SyncRejectedError('Disk full', 'file_save_error'));
+        service.trackDelta(Delta.fromChanges([Change.update(good, edited)]));
+        service.saveUncommittedChanges('edit');
+        await jest.advanceTimersByTimeAsync(100);
+        expect(pamet.appViewState.storageState.saveError).toBe('Disk full');
+        expect(pamet.appViewState.storageState.saveStatus).toBe('error');
+
+        commit.mockImplementationOnce(async (_pid, deltaData) => ({
+            type: 'commit',
+            commit: { id: 'c2', parent_id: 'c1', message: 'ok', timestamp: 2, snapshot_hash: 'h2', delta_data: deltaData },
+        }));
+        expect(service.retrySave()).toBe(true);
+        await jest.advanceTimersByTimeAsync(0);
+        expect(commit).toHaveBeenCalledTimes(4);
+        expect(pamet.appViewState.storageState.saveError).toBeNull();
+        expect(pamet.appViewState.storageState.saveStatus).toBe('saved');
+
+        // 4. Deleting a rejected draft cancels _stagedChanges and clears saveError cleanly.
+        const bad2 = new Page({ id: 'p-bad2', parent_id: '', path: 'x:y.canvas.html', created: '', modified: '' });
+        store.insertOne(bad2);
+        commit.mockRejectedValueOnce(new SyncRejectedError('Illegal character ":"', 'rejected'));
+        service.trackDelta(Delta.fromChanges([Change.create(bad2)]));
+        service.saveUncommittedChanges('create bad2');
+        await jest.advanceTimersByTimeAsync(100);
+        expect(pamet.appViewState.storageState.saveStatus).toBe('error');
+
+        store.removeOne(bad2);
+        service.trackDelta(Delta.fromChanges([Change.delete(bad2)]));
+        service.saveUncommittedChanges('delete bad2');
+        await jest.advanceTimersByTimeAsync(100);
+        expect(commit).toHaveBeenCalledTimes(5);
+        expect(pamet.appViewState.storageState.saveError).toBeNull();
+        expect(pamet.appViewState.storageState.saveStatus).toBe('saved');
+    } finally {
+        logError.mockRestore();
+        await service.flushAndDispose();
+        jest.clearAllTimers();
+        jest.useRealTimers();
+    }
+});
+
+test('DesktopStorageAddon.onRemoteDelta produces derived CardNote link updates for external page rename', async () => {
+    const inner = new InMemoryStore();
+    const p1 = new Page({ id: 'p1', parent_id: '', path: 'old.canvas.html', created: '', modified: '' });
+    const p2 = new Page({ id: 'p2', parent_id: '', path: 'other.canvas.html', created: '', modified: '' });
+    const linkNote = new CardNote({
+        id: 'n1',
+        parent_id: 'p2',
+        geometry: [0, 0, 100, 50],
+        style: { color_role: 'on_surface', background_color_role: 'surface' },
+        content: { text: 'old', page_ref: { id: 'p1', path: 'old.canvas.html' } },
+        metadata: {},
+        created: '',
+        modified: '',
+    });
+    inner.loadData([p1, p2, linkNote]);
+
+    const psm = {
+        config: {
+            projectId: 'proj1',
+            remoteStore: { args: { projectId: 'proj1', baseUrl: 'http://desktop.test', auth: { type: 'Bearer', token: 't' } } },
+        },
+    } as unknown as ProjectStorageManager;
+    const addon = new DesktopStorageAddon(psm);
+
+    const renamed = p1.copy();
+    renamed.path = 'renamed.canvas.html';
+    const externalDelta = Delta.fromChanges([Change.update(p1, renamed)]);
+
+    const derived = await addon.onRemoteDelta(externalDelta, new InMemoryAsyncStore(inner));
+    expect(derived).not.toBeNull();
+    const noteChange = derived!.change('n1');
+    expect(noteChange?.isUpdate()).toBe(true);
+    expect((noteChange?.forwardComponent as any).content).toEqual({
+        text: 'renamed',
+        page_ref: { id: 'p1', path: 'renamed.canvas.html' },
+    });
 });

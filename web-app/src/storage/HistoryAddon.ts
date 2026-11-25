@@ -1,8 +1,7 @@
 import { getLogger } from 'sivkit/logging';
-import type { ProjectStorageManager, StorageAddon } from 'sivkit/storage/management/ProjectStorageManager';
+import type { ProjectStorageManager, RemoteStoreArgs, StorageAddon } from 'sivkit/storage/management/ProjectStorageManager';
 import type { StorageAddonDescriptor } from 'sivkit/storage/management/StorageService';
 import { IndexedDBVcsAdapter } from 'sivkit/storage/repository/IndexedDBVcsAdapter';
-import type { DomainStoreAdapterArgs } from 'sivkit/storage/domain-store-adapter/DomainStoreAdapter';
 import { CorruptVcsStoreError } from 'sivkit/storage/repository/VcsAdapter';
 import { Commit, type CommitData } from 'sivkit/storage/version-control/Commit';
 import { buildHashTree } from 'sivkit/storage/version-control/HashTree';
@@ -117,9 +116,9 @@ export class HistoryAddon implements StorageAddon {
         this._psm = psm;
         this._projectId = psm.config.projectId;
         if (config.adapter === 'desktop') {
-            const dsArgs = psm.config.domainStore?.args as DomainStoreAdapterArgs | undefined;
-            if (!dsArgs) throw new Error('Desktop history requires domainStore args');
-            this._repo = new DesktopHistoryRepo(dsArgs);
+            const rsArgs = psm.config.remoteStore?.args as RemoteStoreArgs | undefined;
+            if (!rsArgs) throw new Error('Desktop history requires remoteStore args');
+            this._repo = new DesktopHistoryRepo(rsArgs);
         } else {
             this._repo = new LocalHistoryRepo(config.adapter, this._projectId);
         }
@@ -295,7 +294,8 @@ export class HistoryAddon implements StorageAddon {
             const project = await this._underCommitLock(async () => {
                 // The check covers the commits up to here.
                 this._queue = [];
-                return { hash: repo.hashTree.rootHash(), entities: [...repo.headStore.find()].map(e => e.copy()) };
+                const entities = await repo.headStore.find();
+                return { hash: repo.hashTree.rootHash(), entities: entities.map(e => e.copy()) };
             });
             this._headId = headId;
             if (storedHash !== project.hash) {
@@ -359,7 +359,8 @@ export class HistoryAddon implements StorageAddon {
     private _headSnapshot(): Promise<Entity<EntityData>[]> {
         return this._underCommitLock(async () => {
             if (this._queue.length) await this._record();
-            return [...this._psm.onDeviceRepo.headStore.find()].map(entity => entity.copy());
+            const entities = await this._psm.onDeviceRepo.headStore.find();
+            return entities.map(entity => entity.copy());
         });
     }
 

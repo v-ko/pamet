@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, cast
 
-from sivkit.libs.model import Entity, dump_to_dict
+from sivkit.libs.model import Entity, UnknownFieldBuffer
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
 from sivkit.storage.fs.changes import ApplyResult, Create, Delete, Rename, Replace
@@ -64,6 +64,7 @@ class ProjectSnapshot:
     exclude_patterns: list[str] = field(default_factory=list)
     problems: dict[str, ProjectProblem] = field(default_factory=dict)  # by path
     disk_index: dict[str, DiskEntry] = field(default_factory=dict)  # by path
+    unknown_fields: UnknownFieldBuffer = field(default_factory=UnknownFieldBuffer)
 
 
 def scan_project(project_id: str, repo_root: Path) -> ProjectSnapshot:
@@ -92,7 +93,9 @@ def scan_project(project_id: str, repo_root: Path) -> ProjectSnapshot:
             kind="unlisted_folder", path=rel, reason=exc.strerror or str(exc)
         )
 
-    parsed: list[tuple[str, Fingerprint | None, dict[str, Entity]]] = []
+    parsed: list[
+        tuple[str, Fingerprint | None, dict[str, Entity], UnknownFieldBuffer]
+    ] = []
     for path in walk_project(
         repo_root, snapshot.exclude_patterns, onerror=on_list_error
     ):
@@ -102,8 +105,9 @@ def scan_project(project_id: str, repo_root: Path) -> ProjectSnapshot:
         rel = path.relative_to(repo_root).as_posix()
         # Stat first: a change during the read then shows as a new fingerprint
         fingerprint = file_fingerprint(path)
+        file_unknowns = UnknownFieldBuffer()
         try:
-            entities = read_canvas_file(path, repo_root)
+            entities = read_canvas_file(path, repo_root, unknown_buffer=file_unknowns)
         except ForeignCanvasFile:
             continue
         except CanvasParseError as exc:
@@ -113,16 +117,17 @@ def scan_project(project_id: str, repo_root: Path) -> ProjectSnapshot:
             )
             snapshot.disk_index[rel] = DiskEntry(fingerprint, read_error=str(exc))
             continue
-        parsed.append((rel, fingerprint, entities))
+        parsed.append((rel, fingerprint, entities, file_unknowns))
 
     # The newest file wins duplicate ids; on a tie, path order decides.
     parsed.sort(key=lambda item: (-(item[1][1] if item[1] else 0), item[0]))
     owners: dict[str, str] = {}  # entity id → owning path
-    for rel, fingerprint, entities in parsed:
+    for rel, fingerprint, entities, file_unknowns in parsed:
         taken = next((id_ for id_ in entities if id_ in owners), None)
         if taken is None:
             owners.update(dict.fromkeys(entities, rel))
             snapshot.entities.extend(entities.values())
+            snapshot.unknown_fields.merge_from(file_unknowns)
             role = "owner"
         else:
             snapshot.problems[rel] = ProjectProblem(
@@ -167,6 +172,7 @@ class ProjectFolderManager:
         }
         self._on_state_changed = on_state_changed
         self.disk_index = dict(snapshot.disk_index)
+        self.unknown_fields = snapshot.unknown_fields
         self._exclude_patterns = list(snapshot.exclude_patterns)
         for entity in snapshot.entities:
             self.store.insert_one(entity)
@@ -199,6 +205,7 @@ class ProjectFolderManager:
             self.file_storage.close()
         finally:
             self.store.clear()
+            self.unknown_fields.clear()
 
     # -- Project tree walking ---------------------------------------------------
 
@@ -283,12 +290,11 @@ class ProjectFolderManager:
                         raise FileSaveError(error) from error
                     # Removing an unsaved page resolves its error without deleting a foreign file.
                     for change in applied.changes():
-                        if (
-                            change.is_delete()
-                            and change.reverse_component.get("type_name") == "Page"
-                        ):
-                            if change.entity_id not in delete_owners.values():
-                                self.state["errors"].pop(change.entity_id, None)
+                        if change.is_delete():
+                            self.unknown_fields.drop(change.entity_id)
+                            if change.reverse_component.get("type_name") == "Page":
+                                if change.entity_id not in delete_owners.values():
+                                    self.state["errors"].pop(change.entity_id, None)
                     return applied
                 except BaseException:
                     self.store.apply_delta(applied.reversed())
@@ -419,14 +425,14 @@ class ProjectFolderManager:
             return None
 
         # The path is inferred on read
-        file_data = dump_to_dict(page_entity)
+        file_data = self.unknown_fields.dump(page_entity)
         page_path = file_data.pop("path", "")
         children = list(self.store.find(parent_id=page_id))
         file_data["notes"] = [
-            dump_to_dict(c) for c in children if not isinstance(c, Arrow)
+            self.unknown_fields.dump(c) for c in children if not isinstance(c, Arrow)
         ]
         file_data["arrows"] = [
-            dump_to_dict(c) for c in children if isinstance(c, Arrow)
+            self.unknown_fields.dump(c) for c in children if isinstance(c, Arrow)
         ]
         data = dump_canvas_html(file_data).encode("utf-8")
         ids = (page_id, *(child.id for child in children))

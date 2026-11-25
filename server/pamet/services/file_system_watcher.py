@@ -231,7 +231,11 @@ class FileSystemWatcher:
         rel = canvas_path.relative_to(self.repo_root).as_posix()
         problems = self.project_folder_manager.state["problems"]
         try:
-            disk_entities = read_canvas_file(canvas_path, self.repo_root)
+            disk_entities = read_canvas_file(
+                canvas_path,
+                self.repo_root,
+                unknown_buffer=self.project_folder_manager.unknown_fields,
+            )
         except ForeignCanvasFile:
             return
         except CanvasParseError as exc:
@@ -309,7 +313,11 @@ class FileSystemWatcher:
             for entry in entries:
                 if entry.is_file() and entry.name.endswith(CANVAS_FILE_EXT):
                     try:
-                        entities = read_canvas_file(entry, repo_root)
+                        entities = read_canvas_file(
+                            entry,
+                            repo_root,
+                            unknown_buffer=self.project_folder_manager.unknown_fields,
+                        )
                     except (ForeignCanvasFile, CanvasParseError):
                         continue
                     for entity in entities.values():

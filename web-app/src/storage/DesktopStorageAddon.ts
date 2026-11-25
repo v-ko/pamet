@@ -1,41 +1,47 @@
 import { getLogger } from 'sivkit/logging';
-import type { ProjectStorageManager, StorageAddon } from 'sivkit/storage/management/ProjectStorageManager';
-import { Delta, type DeltaData } from 'sivkit/model/Delta';
+import type {
+    ProjectStorageManager,
+    RemoteStoreArgs,
+    StorageAddon,
+} from 'sivkit/storage/management/ProjectStorageManager';
+import type { AsyncStore } from 'sivkit/storage/domain-store/AsyncStore';
+import { Delta } from 'sivkit/model/Delta';
 import { Change } from 'sivkit/model/Change';
-import { canvasPageNameFromPath } from '@/model/Page';
+import { CardNote } from '@/model/CardNote';
+import { Page, canvasPageNameFromPath } from '@/model/Page';
 import {
     linkUpdatesForPageRename,
     linkUpdatesForPageDelete,
 } from '@/model/correctness';
 import { buildRestApiAuthHeaders } from 'sivkit/storage/rest-api/Auth';
-import type { DomainStoreAdapterArgs } from 'sivkit/storage/domain-store-adapter/DomainStoreAdapter';
 
 const log = getLogger('DesktopStorageAddon');
 
 /**
- * Desktop-specific addon for PSM.
+ * Desktop-specific addon for ProjectStorageManager.
  *
  * Handles:
- * - Bridge lifecycle (PUT/DELETE to backend)
- * - FS-change streaming via SSE (fetches /changes/stream)
- * - Reference enrichment before committing streamed deltas
+ * - Bridge lifecycle (PUT/DELETE /bridge to backend)
+ * - Derived page_ref link updates when external FS deltas rename/delete pages
+ *
+ * Entity snapshots, delta pushes, and SSE streaming are handled by
+ * SivKit's `RestSyncedStore` configured via `remoteStore`.
  */
 export class DesktopStorageAddon implements StorageAddon {
     private _psm: ProjectStorageManager;
     private _baseUrl: string;
     private _projectId: string;
     private _headers: HeadersInit;
-    private _abortController: AbortController | null = null;
 
     constructor(psm: ProjectStorageManager) {
         this._psm = psm;
-        const dsArgs = psm.config.domainStore?.args as DomainStoreAdapterArgs | undefined;
-        if (!dsArgs) {
-            throw new Error('DesktopStorageAddon requires domainStore config with args');
+        const rsArgs = psm.config.remoteStore?.args as RemoteStoreArgs | undefined;
+        if (!rsArgs) {
+            throw new Error('DesktopStorageAddon requires remoteStore config with args');
         }
-        this._projectId = dsArgs.projectId;
-        this._baseUrl = dsArgs.baseUrl;
-        this._headers = buildRestApiAuthHeaders(dsArgs.auth);
+        this._projectId = rsArgs.projectId;
+        this._baseUrl = rsArgs.baseUrl;
+        this._headers = buildRestApiAuthHeaders(rsArgs.auth);
     }
 
     private _projectUrl(path: string): string {
@@ -61,19 +67,10 @@ export class DesktopStorageAddon implements StorageAddon {
     }
 
     async onProjectLoaded(): Promise<void> {
-        log.info('DesktopStorageAddon: project loaded, starting SSE stream');
-        this._abortController = new AbortController();
-        void this._connectStream();
+        // SSE stream is started by ProjectStorageManager on RestSyncedStore.
     }
 
     async onProjectUnloading(): Promise<void> {
-        log.info('DesktopStorageAddon: stopping SSE stream');
-        if (this._abortController) {
-            this._abortController.abort();
-            this._abortController = null;
-        }
-
-        // Tear down bridge
         const response = await fetch(this._projectUrl('/bridge'), {
             method: 'DELETE',
             headers: this._headers,
@@ -85,133 +82,58 @@ export class DesktopStorageAddon implements StorageAddon {
         }
     }
 
-    // -- FS-change SSE stream ----------------------------------------------
-
-    private async _connectStream(): Promise<void> {
-        let reported = false;
-        while (this._abortController && !this._abortController.signal.aborted) {
-            try {
-                await this._streamOnce();
-            } catch (e) {
-                if (!this._abortController || this._abortController.signal.aborted) break;
-                if (!reported) log.error('DesktopStorageAddon: stream error', e);
-                reported = true;
-            }
-            // EOF also needs a delay; an immediately closed stream must not spin.
-            if (this._abortController?.signal.aborted) break;
-            await new Promise(resolve => setTimeout(resolve, 2000));
-        }
-    }
-
-    private async _streamOnce(): Promise<void> {
-        const response = await fetch(this._projectUrl('/changes/stream'), {
-            method: 'GET',
-            headers: this._headers,
-            cache: 'no-store',
-            signal: this._abortController!.signal,
-        });
-
-        if (!response.ok) {
-            // Report HTTP rejections and stop this subscription. Other stream
-            // errors and EOF retain the reconnect loop above.
-            const payload = await response.json().catch(() => null);
-            if (!this._abortController || this._abortController.signal.aborted) return;
-            const detail = typeof payload?.detail === 'string' ? `: ${payload.detail}` : '';
-            const status = `${response.status} ${response.statusText}`.trim();
-            this._abortController?.abort();
-            this._psm.parentStorageService?.reportError(
-                `External file-change updates stopped (${status})${detail}`,
-            );
-            return;
-        }
-
-        const reader = response.body!.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        try {
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-
-                buffer += decoder.decode(value, { stream: true });
-                const parts = buffer.split('\n\n');
-                buffer = parts.pop()!;
-
-                for (const part of parts) {
-                    if (!part.trim()) continue;
-                    const data = this._parseSSEData(part);
-                    if (!data) continue;
-
-                    const deltaData = JSON.parse(data) as DeltaData;
-                    if (deltaData && Object.keys(deltaData).length > 0) {
-                        const enriched = this._updateReferences(deltaData);
-                        const ss = this._psm.parentStorageService;
-                        if (!ss) return;
-                        await ss.commit(
-                            this._psm.config.projectId,
-                            enriched,
-                            'external filesystem change',
-                        );
-                    }
-                }
-            }
-        } finally {
-            reader.releaseLock();
-        }
-    }
-
-    private _parseSSEData(raw: string): string | null {
-        let data = '';
-        for (const line of raw.split('\n')) {
-            if (line.startsWith('data: ')) data += line.slice(6);
-        }
-        return data || null;
-    }
+    // -- Reference enrichment for external FS changes ----------------------
 
     /**
-     * Enrich a raw FS delta with reference updates for page renames/deletes.
-     *
-     * The TS headStore still holds the pre-delta state, so we can query it
-     * to find CardNotes that need updating.
+     * Compute derived CardNote link updates for pages renamed or deleted by an
+     * external filesystem delta. Called under the commit lock before the
+     * external delta is committed, so `headStore` still holds pre-delta state.
      */
-    private _updateReferences(deltaData: DeltaData): DeltaData {
-        const delta = new Delta(structuredClone(deltaData));
-        const headStore = this._psm.onDeviceRepo.headStore;
-        const extraChanges: Change[] = [];
-
+    async onRemoteDelta(delta: Delta, headStore: AsyncStore): Promise<Delta | null> {
+        const pageChanges: Change[] = [];
         for (const change of delta.changes()) {
             const fwd = change.forwardComponent as Record<string, any>;
             const rev = change.reverseComponent as Record<string, any>;
-            const typeName = fwd.type_name || rev.type_name;
+            if (change.isDelete() && rev.type_name === 'Page') {
+                pageChanges.push(change);
+            } else if (change.isUpdate() && 'path' in fwd && 'path' in rev) {
+                const existing = await headStore.findOne({ id: change.entityId });
+                if (existing instanceof Page || fwd.type_name === 'Page' || rev.type_name === 'Page') {
+                    pageChanges.push(change);
+                }
+            }
+        }
+        if (pageChanges.length === 0) return null;
 
-            if (typeName !== 'Page') continue;
+        const notes = await headStore.find({ type: CardNote });
+        const noteSource = {
+            *find() {
+                yield* notes;
+            },
+        };
+        const extraChanges: Change[] = [];
+
+        for (const change of pageChanges) {
+            const fwd = change.forwardComponent as Record<string, any>;
+            const rev = change.reverseComponent as Record<string, any>;
 
             if (change.isUpdate() && 'path' in fwd && 'path' in rev) {
-                // Page renamed — update link text and page_ref on matching notes
                 const newPath = fwd.path as string;
                 const newName = canvasPageNameFromPath(newPath);
                 extraChanges.push(
-                    ...linkUpdatesForPageRename(headStore, change.entityId, newName, newPath)
+                    ...linkUpdatesForPageRename(noteSource, change.entityId, newName, newPath)
                         .map(u => Change.update(u.original, u.updated))
                 );
             } else if (change.isDelete()) {
-                // Page deleted — mark linking notes
                 const pageName = canvasPageNameFromPath(rev.path as string);
                 extraChanges.push(
-                    ...linkUpdatesForPageDelete(headStore, change.entityId, pageName)
+                    ...linkUpdatesForPageDelete(noteSource, change.entityId, pageName)
                         .map(u => Change.update(u.original, u.updated))
                 );
             }
         }
 
-        // Merge extra changes into the delta
-        for (const c of extraChanges) {
-            delta.addChange(c);
-        }
-
-        return delta.data;
+        if (extraChanges.length === 0) return null;
+        return Delta.fromChanges(extraChanges);
     }
-
-
 }

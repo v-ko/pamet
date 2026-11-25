@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import "@/views/dialogs/Dialog.css";
 import { AppViewState } from "@/views/AppViewState";
 import { PametTabIndex } from '@/app/constants';
+import { pamet } from '@/app/facade';
 import { getLogger } from "sivkit/logging";
 
 const log = getLogger("StorageStatusDialog");
@@ -124,6 +125,19 @@ export const StorageStatusDialog = observer(function StorageStatusDialog({ state
         {errors.length > 0 ? errors.map((message, index) => (
           <div key={index} className="dialog-error">{message}</div>
         )) : <div>No errors recorded.</div>}
+
+        {state.storageState.saveError && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => pamet.retrySave()}
+              title="Retry saving pending changes to disk."
+            >
+              Retry Save
+            </button>
+          </div>
+        )}
 
         <button
           type="button"

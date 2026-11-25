@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sivkit.libs.model import Entity, load_from_dict
+from sivkit.libs.model import Entity, UnknownFieldBuffer, load_from_dict
 
 from pamet.services.constants import MAX_CANVAS_FILE_BYTES
 from pamet.storage.canvas_html import read_canvas_file as _read_canvas_html
@@ -20,7 +20,12 @@ class ProjectTooLargeError(Exception):
     """Raised when a project folder exceeds the walk budget."""
 
 
-def read_canvas_file(canvas_path: Path, repo_root: Path) -> dict[str, Entity]:
+def read_canvas_file(
+    canvas_path: Path,
+    repo_root: Path,
+    *,
+    unknown_buffer: UnknownFieldBuffer | None = None,
+) -> dict[str, Entity]:
     """Parse a .canvas file and return a flat {entity_id → Entity} map.
 
     The Page entity's ``path`` is inferred from the file's location relative
@@ -65,15 +70,16 @@ def read_canvas_file(canvas_path: Path, repo_root: Path) -> dict[str, Entity]:
         page_data.setdefault("parent_id", "")
         page_data["path"] = canvas_path.relative_to(repo_root).as_posix()
 
+        load = unknown_buffer.load if unknown_buffer is not None else load_from_dict
         entities: dict[str, Entity] = {}
 
         # Page entity
-        entities[page_id] = load_from_dict(page_data)
+        entities[page_id] = load(page_data)
 
         for child_dict in (*notes, *arrows):
             child_id = child_dict.get("id")
             if child_id:
-                entities[child_id] = load_from_dict(child_dict)
+                entities[child_id] = load(child_dict)
 
         return entities
     except (CanvasParseError, ForeignCanvasFile):

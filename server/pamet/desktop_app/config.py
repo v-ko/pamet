@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QStandardPaths
-from sivkit.libs.model import Entity, dump_to_dict, load_from_dict
+from sivkit.libs.model import Entity, UnknownFieldBuffer, dump_to_dict, load_from_dict
 from sivkit.storage.fs.ops import atomic_replace, delete, make_folder
 from sivkit.util import get_new_id
 
@@ -79,8 +79,14 @@ def repo_settings_path(repo_path: Path) -> Path:
     return Path(repo_path) / ".pamet" / REPO_PROPERTIES_JSON
 
 
-def config_bytes(entity: Entity) -> bytes:
-    data = dump_to_dict(entity)
+def config_bytes(
+    entity: Entity, *, unknown_buffer: UnknownFieldBuffer | None = None
+) -> bytes:
+    data = (
+        unknown_buffer.dump(entity)
+        if unknown_buffer is not None
+        else dump_to_dict(entity)
+    )
     # parent_id is internal store structure, not a persisted setting.
     data.pop("parent_id", None)
     return json.dumps(data, indent=4, ensure_ascii=False).encode("utf-8")
@@ -102,7 +108,10 @@ def write_config_file(path: Path, data: bytes | None) -> None:
 
 
 def get_repo_settings(
-    repo_path: Path, project_id: str | None = None
+    repo_path: Path,
+    project_id: str | None = None,
+    *,
+    unknown_buffer: UnknownFieldBuffer | None = None,
 ) -> ProjectProperties:
     """Read the project settings entity; missing fields use model defaults."""
     path = repo_settings_path(repo_path)
@@ -120,13 +129,18 @@ def get_repo_settings(
             project_id=project_id,
         )
     )
-    merged = {**defaults, **{k: v for k, v in data.items() if k in defaults}}
+    if unknown_buffer is not None:
+        merged = {**defaults, **data}
+    else:
+        merged = {**defaults, **{k: v for k, v in data.items() if k in defaults}}
     merged.update(
         type_name="ProjectProperties",
         parent_id="",
         id=ProjectProperties.id_for_project(project_id),
         project_id=project_id,
     )
+    if unknown_buffer is not None:
+        return unknown_buffer.load(merged)
     return load_from_dict(merged)
 
 

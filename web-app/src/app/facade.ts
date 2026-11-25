@@ -21,7 +21,7 @@ import { PametProjectData, ProjectReference, defaultProjectSettings } from "@/mo
 import { Keybinding, KeybindingService } from "@/services/KeybindingService";
 import { FocusManager } from "@/services/FocusManager";
 import { Delta } from "sivkit/model/Delta";
-import { StoreSyncService } from "sivkit/storage/sync/StoreSyncService";
+import { SyncedStore } from "sivkit/storage/sync/SyncedStore";
 import { switchProject } from "@/procedures/app";
 import { appActions } from "@/actions/app";
 import { replayActions } from "@/actions/replay";
@@ -270,6 +270,10 @@ export class PametFacade extends PametStore {
             throw Error('Project sync service not set');
         }
         return this._projectSyncService;
+    }
+
+    retrySave(): boolean {
+        return this._projectSyncService?.retrySave() ?? false;
     }
 
     get storageService() {
@@ -621,7 +625,7 @@ export class PametFacade extends PametStore {
         return this._appConfigStore;
     }
 
-    async setupConfigStore(syncService: StoreSyncService) {
+    async setupConfigStore(syncService: SyncedStore) {
         const store = new InMemoryStore();
         syncService.setStore(store);
         await syncService.initialize();

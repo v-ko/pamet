@@ -3,7 +3,7 @@ import { getLogger } from "sivkit/logging";
 import { Delta } from "sivkit/model/Delta";
 import { Change, ChangeType } from "sivkit/model/Change";
 import { Entity, EntityData, SerializedEntityData, dumpToDict, loadFromDict } from "sivkit/model/Entity";
-import { StoreSyncServiceBase } from "sivkit/storage/sync/StoreSyncServiceBase";
+import { SyncedStore } from "sivkit/storage/sync/SyncedStore";
 
 // Import config entity types to ensure they're registered in the entity library
 import "@/model/config/UserSettings";
@@ -14,7 +14,7 @@ const log = getLogger('LocalStorageConfigSync');
 
 const CONFIG_KEY_PREFIX = 'pamet-config:';
 
-export class LocalStorageConfigSync extends StoreSyncServiceBase {
+export class LocalStorageConfigSync extends SyncedStore {
     private _storageListener: ((event: StorageEvent) => void) | null = null;
 
     async initialize(): Promise<void> {

@@ -9,7 +9,7 @@ import { DEFAULT_KEYBINDINGS } from "@/app/default-keybindings";
 import { ensureProjectAndNavigate } from "@/procedures/app";
 import { appActions } from "@/actions/app";
 
-import { WebSocketSyncService } from "sivkit/storage/sync/WebSocketSyncService";
+import { WebSocketSyncedStore } from "sivkit/storage/sync/WebSocketSyncedStore";
 
 import WebApp from "@/views/App";
 import folderCheckIconUrl from "@/resources/icons/folder-check-line.svg";
@@ -17,9 +17,8 @@ import folderLineIconUrl from "@/resources/icons/folder-line.svg";
 import folderWarningIconUrl from "@/resources/icons/folder-warning-line.svg";
 import folderCloseIconUrl from "@/resources/icons/folder-close-line.svg";
 
-import { FileStoreAdapterNames } from 'sivkit/storage/management/ProjectStorageManager';
+import { FileStoreAdapterNames, RemoteStoreNames } from 'sivkit/storage/management/ProjectStorageManager';
 import { VcsAdapterNames } from 'sivkit/storage/repository/Repository';
-import { DomainStoreAdapterNames } from 'sivkit/storage/domain-store-adapter/DomainStoreAdapter';
 import { StorageServiceProxy } from "sivkit/storage/management/StorageServiceProxy";
 import { registerEntityClasses } from "@/app/entityRegistrationHack";
 import { LOCAL_USER_ID } from "@/app/constants";
@@ -80,8 +79,8 @@ const desktopStorageConfigFactory: ProjectStorageConfigFactory = (projectId, use
                 auth: desktopAuth,
             }
         },
-        domainStore: {
-            name: 'RestApi' as DomainStoreAdapterNames,
+        remoteStore: {
+            name: 'RestApi' as RemoteStoreNames,
             args: {
                 projectId: projectId,
                 baseUrl: baseUrl,
@@ -107,7 +106,7 @@ async function initializeDesktopApp() {
 
     // Setup config store with WebSocket sync to desktop server
     const wsUrl = baseUrl.replace(/^http/, 'ws') + '/config/store/ws';
-    const configSync = new WebSocketSyncService({
+    const configSync = new WebSocketSyncedStore({
         role: 'receiver',
         url: wsUrl,
         onDisconnected: () => appActions.setBackendStorageConnected(appViewState, false),

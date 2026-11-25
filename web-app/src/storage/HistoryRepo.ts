@@ -1,4 +1,4 @@
-import type { DomainStoreAdapterArgs } from 'sivkit/storage/domain-store-adapter/DomainStoreAdapter';
+import type { RemoteStoreArgs } from 'sivkit/storage/management/ProjectStorageManager';
 import { IndexedDBVcsAdapter } from 'sivkit/storage/repository/IndexedDBVcsAdapter';
 import { getVcsAdapter } from 'sivkit/storage/repository/Repository';
 import { RestApiVcsAdapter } from 'sivkit/storage/repository/RestApiVcsAdapter';
@@ -97,7 +97,7 @@ export class LocalHistoryRepo implements HistoryRepo {
 export class DesktopHistoryRepo implements HistoryRepo {
     private _adapter: RestApiVcsAdapter;
 
-    constructor(args: DomainStoreAdapterArgs) {
+    constructor(args: RemoteStoreArgs) {
         const pathPrefix = `/desktop/projects/${encodeURIComponent(args.projectId)}/changes/history`;
         this._adapter = new RestApiVcsAdapter(pathPrefix, HISTORY_BRANCH, args.baseUrl, args.auth);
     }

@@ -2,6 +2,8 @@
 import { Change } from 'sivkit/model/Change';
 import { Delta } from 'sivkit/model/Delta';
 import { InMemoryStore } from 'sivkit/storage/domain-store/InMemoryStore';
+import { InMemoryAsyncStore } from 'sivkit/storage/domain-store/AsyncStore';
+import { RestSyncedStore } from 'sivkit/storage/sync/RestSyncedStore';
 import type { ProjectStorageManager, ProjectStorageConfig } from 'sivkit/storage/management/ProjectStorageManager';
 import { StorageService } from 'sivkit/storage/management/StorageService';
 import { IndexedDBVcsAdapter } from 'sivkit/storage/repository/IndexedDBVcsAdapter';
@@ -74,8 +76,8 @@ test('HistoryAddon checks history at startup, copies commits and patches edits m
     const headStore = new InMemoryStore();
     const first = page('first');
     headStore.insertOne(first);
-    const repo: { headStore: InMemoryStore, hashTree: HashTree } = {
-        headStore, hashTree: await buildHashTree(headStore),
+    const repo = {
+        headStore: new InMemoryAsyncStore(headStore), hashTree: await buildHashTree(headStore),
     };
     const reportError = jest.fn();
     const publishAddonState = jest.fn();
@@ -208,7 +210,10 @@ test('desktop history drains an accepted append before the bridge disconnects', 
             appending.resolve();
             await finish.promise;
             order.push('history appended');
-        } else if (!path.endsWith('/changes')) {
+        } else if (path.endsWith('/changes')) {
+            const body = JSON.parse(init!.body as string);
+            return new Response(JSON.stringify({ accepted: true, delta: body.delta }));
+        } else {
             throw new Error(`Unexpected request ${path}`);
         }
         return new Response('{}');
@@ -217,7 +222,7 @@ test('desktop history drains an accepted append before the bridge disconnects', 
         projectId: 'desktop-lifecycle', deviceBranchName: 'main',
         onDeviceVcsAdapter: { name: 'InMemorySingletonForTesting', args: { projectId: 'desktop-lifecycle', localBranchName: 'main' } },
         onDeviceFileStore: { name: 'InMemory', args: { projectId: 'desktop-lifecycle' } },
-        domainStore: { name: 'RestApi', args: {
+        remoteStore: { name: 'RestApi', args: {
             projectId: 'desktop-lifecycle', baseUrl: 'http://desktop.test', auth: { type: 'Bearer', token: 'test' },
         } },
     };
@@ -270,10 +275,10 @@ test('an unreadable desktop history stops recording until the user approves a ne
     const headStore = new InMemoryStore();
     const reportError = jest.fn();
     const psm = {
-        config: { projectId: 'p1', domainStore: { args: {
+        config: { projectId: 'p1', remoteStore: { args: {
             projectId: 'p1', baseUrl: 'http://desktop.test', auth: { type: 'Bearer', token: 'test' },
         } } },
-        onDeviceRepo: { headStore, hashTree: await buildHashTree(headStore) },
+        onDeviceRepo: { headStore: new InMemoryAsyncStore(headStore), hashTree: await buildHashTree(headStore) },
         parentStorageService: { reportError, publishAddonState: jest.fn() },
     } as unknown as ProjectStorageManager;
     let unreadable = true;
@@ -326,11 +331,6 @@ test('file-change streams throttle EOF reconnects and report backend rejection o
     try {
         for (const rejected of [false, true]) {
             const reportError = jest.fn();
-            const psm = {
-                config: { domainStore: { args: {
-                    projectId: 'p1', baseUrl: 'http://desktop.test', auth: { type: 'Bearer', token: 'test' },
-                } } }, parentStorageService: { reportError },
-            } as unknown as ProjectStorageManager;
             let connections = 0;
             jest.spyOn(globalThis, 'fetch').mockImplementation(async url => {
                 if (!String(url).endsWith('/changes/stream')) return new Response('{}');
@@ -338,18 +338,21 @@ test('file-change streams throttle EOF reconnects and report backend rejection o
                 return rejected ? new Response(JSON.stringify({ detail: 'Project is not loaded' }), { status: 412 })
                     : new Response(new ReadableStream({ start(controller) { controller.close(); } }));
             });
-            const addon = new DesktopStorageAddon(psm);
+            const remote = new RestSyncedStore({
+                endpoint: 'http://desktop.test/desktop/projects/p1',
+                onStreamError: reportError,
+            });
             try {
-                await addon.onProjectLoaded();
+                remote.startStream();
                 await jest.advanceTimersByTimeAsync(0);
                 expect(connections).toBe(1);
                 await jest.advanceTimersByTimeAsync(2000);
                 expect(connections).toBe(rejected ? 1 : 2);
                 expect(reportError.mock.calls).toEqual(rejected
-                    ? [['External file-change updates stopped (412): Project is not loaded']]
+                    ? [['External change updates stopped (412): Project is not loaded']]
                     : []);
             } finally {
-                await addon.onProjectUnloading();
+                remote.dispose();
                 await jest.advanceTimersByTimeAsync(2000);
             }
         }

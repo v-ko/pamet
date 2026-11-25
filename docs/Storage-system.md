@@ -134,45 +134,43 @@ sequenceDiagram
 
 The proxy forwards reads to `StorageService`. Applying the initial delta triggers the store callback, which updates view state without tracking the data for another save (`remote` origin). After hydration, the facade initializes search and replay services.
 
-On desktop, manager initialization establishes the filesystem bridge and reads entities through the domain-store adapter to hydrate the repository's committed store. The tab still hydrates through the graph/commit path above. Offline web reconstructs state from the working VCS without a separate domain-store adapter.
+On desktop, manager initialization establishes the filesystem bridge and reads entities through `RestSyncedStore` (`remoteStore`) to hydrate the repository's committed `AsyncStore`. The tab still hydrates through the graph/commit path above. Offline web reconstructs state from the working VCS using a local `InMemoryAsyncStore`.
 
 | Mode | Working VCS | Entity files | Media |
 | --- | --- | --- | --- |
-| Desktop | IndexedDB | Project folder through REST | REST |
-| Offline web | IndexedDB | Reconstructed from VCS | CacheAPI |
+| Desktop | IndexedDB | Project folder through `RestSyncedStore` | REST |
+| Offline web | IndexedDB | Reconstructed from VCS (`InMemoryAsyncStore`) | CacheAPI |
 
 A separate service worker serves cached media in web mode; it does not own the repository.
 
 ## Desktop filesystem integration and history
-Desktop integration belongs with the project manager and storage service rather than autonomous adapters: filesystem edits and tab saves need to enter the same commit path, and entity files need to reflect what was actually committed. The Python bridge manages the project folder; the REST domain-store adapter reads its entities and writes committed deltas. `DesktopStorageAddon` establishes the bridge and subscribes to its filesystem-change stream.
+Desktop integration belongs with the project manager and storage service: filesystem edits and tab saves enter the same commit path, and entity files are the ground truth. The Python bridge (`ProjectFolderManager`) manages the project folder; SivKit's `RestSyncedStore` (`remoteStore`) reads entity snapshots, gates commits via `POST /changes`, and streams external filesystem deltas over SSE. `DesktopStorageAddon` establishes/tears down the bridge (`PUT/DELETE /bridge`) and provides the `onRemoteDelta` hook for Pamet-specific `page_ref` link updates.
 
-### Filesystem changes and write-back
-The bridge compares changed files with its in-memory entity state and sends the resulting deltas over SSE. Before submitting a delta to `StorageService`, `DesktopStorageAddon` adds link updates for page renames and deletions, using the repository's committed store to find affected notes.
+### Push-before-commit and external filesystem changes
+Tab saves are serialized by `StorageService` under the per-project Web Lock (`storage-commit-${projectId}`). `Repository.commit` delegates to `headStore.applyDelta`, which (when backed by `RestSyncedStore`) applies and filters conflicts locally, pushes to `POST /changes`, and rolls back if Python rejects the delta or fails to write a file. Only after Python accepts and writes to disk does `Repository` create the commit, notify `HistoryAddon`, squash, and broadcast `repoUpdate` to tabs. On failure, `OptimisticProjectSyncService` retains the failed delta without reverting UI and offers user-invoked Retry (or automatic retry when a subsequent edit merges onto it).
+
+For external filesystem changes, `RestSyncedStore` receives the delta over SSE and routes it into `StorageService.handleRemoteDelta` under the same commit lock: `DesktopStorageAddon.onRemoteDelta` computes any derived `CardNote` link updates, the external delta is committed locally with `origin: 'remote'` (suppressing echo back to `POST /changes`), and only the derived link updates are pushed back to Python.
 
 ```mermaid
 flowchart TD
-		subgraph Incoming["Filesystem changes · Python bridge"]
+		subgraph Incoming["External FS changes · Python bridge"]
 			Detect["Compare changed files<br>with in-memory entities"]
 			Stream["Send entity delta over SSE"]
 			Detect --> Stream
 		end
-		subgraph Addon["DesktopStorageAddon"]
-			Enrich["Add link updates<br>for page renames / deletions"]
+		subgraph Storage["StorageService (commit lock)"]
+			Enrich["DesktopStorageAddon.onRemoteDelta<br>Compute derived page_ref updates"]
+			LocalCommit["Commit external delta<br>(origin='remote', no echo)"]
+			DerivedCommit["Commit derived delta<br>(pushes via RestSyncedStore)"]
+			Broadcast["Broadcast repoUpdate<br>for tab reconciliation"]
+			Enrich --> LocalCommit --> DerivedCommit --> Broadcast
 		end
-		subgraph Storage["StorageService"]
-			Commit["Commit to working repository"]
-			Broadcast["Broadcast repository update<br>for tab reconciliation"]
-			Write["Send committed delta<br>through REST domain-store adapter"]
-			Commit --> Broadcast --> Write
+		subgraph Outgoing["Tab saves & derived updates · Python bridge"]
+			Push["POST /changes<br>Validate, apply, write files<br>(rollback PFM.store on error)"]
 		end
-		subgraph Outgoing["Write-back · Python bridge"]
-			Files["Apply delta to entity state<br>Write affected files"]
-		end
-		Stream --> Enrich -->|submit commit| Commit
-		Write --> Files
+		Stream --> Enrich
+		DerivedCommit -->|push before commit| Push
 ```
-
-Tab saves enter at the same commit operation. `StorageService` serializes commits with the per-project Web Lock, updates the working repository, broadcasts the resulting graph and commits to tabs, then sends the committed entity delta to the bridge. For a filesystem-originated commit, the original edit is already on disk; write-back also carries any added link updates. The bridge compares state before writing, and its watcher ignores unchanged file content, so writing back does not create another change loop.
 
 Media uses the separate file-store adapter (REST on desktop, CacheAPI offline), not this entity-delta path.
 
