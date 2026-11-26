@@ -13,7 +13,7 @@ class FileSaveErrorData(TypedDict):
 
 
 class ProjectProblem(TypedDict):
-    kind: Literal["unreadable_file", "unlisted_folder", "duplicate_id"]
+    kind: Literal["unreadable_file", "unlisted_folder", "duplicate_id", "watcher_error"]
     path: str  # Relative to the project root
     reason: str
 

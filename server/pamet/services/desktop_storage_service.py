@@ -185,7 +185,7 @@ class DesktopStorageService:
     def _end_project_streams(self, project: _Project) -> None:
         self._run_close_callbacks(project.close_callbacks)
         if project.pfm is not None:
-            project.pfm.fs_watcher.close_stream()
+            project.pfm.close_stream()
 
     @property
     def config_sync_service(self) -> WebSocketSyncService:
@@ -282,6 +282,7 @@ class DesktopStorageService:
             )
             self._load_project_config(project_id, project.pfm)
             project.state = "open"
+            project.pfm.fs_watcher.start_watching()
             self._publish_project_state(project_id)
             log.info("Loaded project %s from %s", project_id, project.root)
         except Exception:

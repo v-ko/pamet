@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import threading
 from collections import Counter
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, cast
@@ -23,9 +23,13 @@ from pamet.model.arrow import Arrow
 from pamet.model.page import Page
 from pamet.model.service_state import FileSystemState, ProjectProblem
 from pamet.services.backup import BackupService
-from pamet.services.constants import CANVAS_FILE_EXT
-from pamet.services.file_system_watcher import FileSystemWatcher
+from pamet.services.constants import CANVAS_FILE_EXT, MAX_WALK_ENTRIES
 from pamet.storage.canvas_html import dump_canvas_html
+from pamet.storage.canvas_reconciler import (
+    CanvasReconciler,
+    ParsedBatch,
+    parse_canvas_files,
+)
 from pamet.storage.canvas_writes import (
     PageWrite,
     SaveRejected,
@@ -34,11 +38,18 @@ from pamet.storage.canvas_writes import (
     target,
     write_changes,
 )
+from pamet.storage.content_paths import is_metadata_path
 from pamet.storage.disk_index import DiskEntry, Fingerprint, file_fingerprint
 from pamet.storage.file_storage_adapter import FileStorageAdapter, rebuild_file_index
+from pamet.storage.folder_watcher import FolderDiff, FolderWatcher
 from pamet.storage.migrations.manager import MigrationManager
 from pamet.storage.pamet_in_memory_store import PametInMemoryStore
-from pamet.storage.project_walk import iter_canvas_paths, walk_project
+from pamet.storage.project_walk import (
+    IGNORED_DIRS,
+    iter_canvas_paths,
+    matches_exclude,
+    walk_project,
+)
 from pamet.storage.service_utils import (
     CanvasParseError,
     ForeignCanvasFile,
@@ -46,6 +57,9 @@ from pamet.storage.service_utils import (
 )
 
 log = logging.getLogger(__name__)
+
+# Problem key in PFM.state["problems"] for watcher startup/runtime failures.
+WATCHER_PROBLEM_KEY = "__watcher__"
 
 
 class FileSaveError(Exception):
@@ -162,9 +176,7 @@ class ProjectFolderManager:
         self.project_id = project_id
         self.repo_root = Path(repo_root)
         self.store = PametInMemoryStore()
-        self.write_lock = threading.Lock()  # Held during writes to suppress watcher
         self.mutation_lock = asyncio.Lock()  # One save or sweep at a time
-        self.failed_watch_count: int = 0
         self.state: FileSystemState = {
             "saving": False,
             "errors": {},
@@ -173,12 +185,34 @@ class ProjectFolderManager:
         self._on_state_changed = on_state_changed
         self.disk_index = dict(snapshot.disk_index)
         self.unknown_fields = snapshot.unknown_fields
+        self._parse_touched: set[str] | None = None
         self._exclude_patterns = list(snapshot.exclude_patterns)
         for entity in snapshot.entities:
             self.store.insert_one(entity)
 
-        # Not started: the watchdog watcher replaces it (M4).
-        self.fs_watcher = FileSystemWatcher(self)
+        # Subscriber delta stream state (one SSE subscriber per project)
+        self._pending_delta = Delta()
+        self._delta_queue: asyncio.Queue | None = None
+        self._stream_closed = False
+
+        self.fs_watcher = FolderWatcher(
+            self.repo_root,
+            on_diff=self._on_folder_diff,
+            on_error=self._on_watcher_error,
+            initial_fingerprints={
+                rel: entry.fingerprint for rel, entry in self.disk_index.items()
+            },
+            file_filter=self._is_canvas_file_allowed,
+            dir_filter=self._is_dir_allowed,
+            max_entries=MAX_WALK_ENTRIES,
+        )
+        self._reconciler = CanvasReconciler(
+            self.repo_root,
+            self.store,
+            self.disk_index,
+            self.unknown_fields,
+            self.state["problems"],
+        )
 
         # Backup service — always present (for querying), scheduling
         # controlled by backups_enabled property
@@ -189,13 +223,64 @@ class ProjectFolderManager:
         # Open the index last so failed backup setup cannot leak its engine.
         self.file_storage = FileStorageAdapter(self.repo_root, self.store)
 
+    def _is_dir_allowed(self, name: str, rel_dir: str) -> bool:
+        if is_metadata_path(rel_dir) or name in IGNORED_DIRS:
+            return False
+        return not matches_exclude(name, rel_dir, self._exclude_patterns)
+
+    def _is_canvas_file_allowed(self, rel_path: str) -> bool:
+        if is_metadata_path(rel_path):
+            return False
+        name = Path(rel_path).name
+        if not name.endswith(CANVAS_FILE_EXT):
+            return False
+        return not matches_exclude(name, rel_path, self._exclude_patterns)
+
+    # -- Change stream (external disk changes → SSE) ---------------------------
+
+    async def deltas_stream(self) -> AsyncGenerator[dict[str, Any]]:
+        """Async generator yielding delta dicts as external filesystem changes arrive."""
+        if self._stream_closed:
+            return
+        if self._delta_queue is not None:
+            raise RuntimeError("Already subscribed — only one subscriber supported")
+
+        self._delta_queue = asyncio.Queue()
+        try:
+            if not self._pending_delta.is_empty():
+                delta_dict = self._pending_delta.asdict()
+                self._pending_delta = Delta()
+                yield delta_dict
+
+            while True:
+                delta_dict = await self._delta_queue.get()
+                if delta_dict is None:
+                    return
+                yield delta_dict
+        finally:
+            self._delta_queue = None
+
+    def close_stream(self) -> None:
+        """End the subscriber, including a response whose generator starts late."""
+        self._stream_closed = True
+        if self._delta_queue is not None:
+            self._delta_queue.put_nowait(None)
+
+    def _emit_delta(self, applied: Delta) -> None:
+        if self._stream_closed:
+            return
+        if self._delta_queue is not None:
+            self._delta_queue.put_nowait(applied.asdict())
+        else:
+            self._pending_delta.merge_with_priority(applied)
+
     # -- Lifecycle -------------------------------------------------------------
 
     async def stop(self) -> None:
         """Stop producers and flush backups while the store is available."""
         try:
-            self.fs_watcher.close_stream()
-            self.fs_watcher.stop_watching()
+            self.close_stream()
+            await self.fs_watcher.stop_watching()
         finally:
             await self.backup_service.close()
 
@@ -295,6 +380,10 @@ class ProjectFolderManager:
                             if change.reverse_component.get("type_name") == "Page":
                                 if change.entity_id not in delete_owners.values():
                                     self.state["errors"].pop(change.entity_id, None)
+                    if any(change.is_delete() for change in applied.changes()):
+                        dup_paths = self._reconciler.duplicate_paths()
+                        if dup_paths:
+                            self.fs_watcher.invalidate(dup_paths)
                     return applied
                 except BaseException:
                     self.store.apply_delta(applied.reversed())
@@ -479,7 +568,66 @@ class ProjectFolderManager:
     def _own(self, rel: str, fingerprint: Fingerprint, ids: tuple[str, ...]) -> None:
         self.disk_index[rel] = DiskEntry(fingerprint, "owner", ids=ids)
         self.state["problems"].pop(rel, None)
+        self.fs_watcher.record_write(rel, fingerprint)
+        if self._parse_touched is not None:
+            self._parse_touched.add(rel)
 
     def _forget(self, rel: str) -> None:
         self.disk_index.pop(rel, None)
         self.state["problems"].pop(rel, None)
+        self.fs_watcher.record_delete(rel)
+        if self._parse_touched is not None:
+            self._parse_touched.add(rel)
+
+    # -- Reconciling FolderDiff (external disk → store) ------------------------
+
+    def _on_watcher_error(self, reason: str) -> None:
+        if WATCHER_PROBLEM_KEY not in self.state["problems"]:
+            self.state["problems"][WATCHER_PROBLEM_KEY] = {
+                "kind": "watcher_error",
+                "path": "",
+                "reason": reason,
+            }
+            self.notify_state_changed()
+
+    async def _on_folder_diff(self, diff: FolderDiff) -> set[str]:
+        """FolderWatcher callback: parse changed files off-thread, then reconcile."""
+        if diff.root_missing:
+            async with self.mutation_lock:
+                if self._reconciler.record_root_missing():
+                    self.notify_state_changed()
+            return set()
+
+        files_to_parse = dict(diff.changed)
+        if diff.full:
+            for rel, entry in self.disk_index.items():
+                if rel in diff.deleted or rel in files_to_parse:
+                    continue
+                if entry.read_error is not None or entry.role == "duplicate":
+                    if rel in self.fs_watcher.fingerprints:
+                        files_to_parse[rel] = self.fs_watcher.fingerprints[rel]
+
+        touched: set[str] = set()
+        self._parse_touched = touched
+        try:
+            batch = (
+                await asyncio.to_thread(
+                    parse_canvas_files, self.repo_root, files_to_parse
+                )
+                if files_to_parse
+                else ParsedBatch()
+            )
+            async with self.mutation_lock:
+                applied, affected_pages, retry_paths, problems_changed = (
+                    self._reconciler.reconcile(diff, batch, skipped_paths=touched)
+                )
+                if affected_pages:
+                    self.backup_service.mark_pages_changed(affected_pages)
+                if problems_changed:
+                    self.notify_state_changed()
+        finally:
+            self._parse_touched = None
+
+        if not applied.is_empty():
+            self._emit_delta(applied)
+        return retry_paths | touched

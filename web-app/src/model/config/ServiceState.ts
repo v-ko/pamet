@@ -7,7 +7,7 @@ export interface FileSaveErrorData {
 }
 
 export interface ProjectProblem {
-    kind: 'unreadable_file' | 'unlisted_folder' | 'duplicate_id';
+    kind: 'unreadable_file' | 'unlisted_folder' | 'duplicate_id' | 'watcher_error';
     path: string;
     reason: string;
 }

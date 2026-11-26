@@ -607,7 +607,7 @@ async def project_changes_stream(project_id: str):
     runtime = _project_runtime(project_id)
 
     async def _sse_generator():
-        async for delta_dict in runtime.fs_watcher.deltas_stream():
+        async for delta_dict in runtime.deltas_stream():
             yield f"data: {json.dumps(delta_dict)}\n\n"
 
     return StreamingResponse(

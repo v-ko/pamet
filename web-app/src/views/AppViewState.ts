@@ -139,7 +139,7 @@ export class AppViewState {
       ...this.storageState.service.errors.map(error => error.message),
       ...Object.values(this.storageState.backend?.config_errors ?? {}),
       ...Object.values(project?.filesystem?.errors ?? {}).map(error => `${error.path}: ${error.message}`),
-      ...Object.values(project?.filesystem?.problems ?? {}).map(problem => `${problem.path}: ${problem.reason}`),
+      ...Object.values(project?.filesystem?.problems ?? {}).map(problem => (problem.path ? `${problem.path}: ${problem.reason}` : problem.reason)),
       ...[project?.backup?.error, this.storageState.saveError, historyProblem]
         .filter((message): message is string => !!message),
     ];
