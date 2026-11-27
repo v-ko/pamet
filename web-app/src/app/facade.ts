@@ -529,8 +529,8 @@ export class PametFacade extends PametStore {
 
         // Load the project in the StorageService, connecting the sync service
         // as the repo-update handler
-        let repoUpdateHandler = (repoUpdate: RepoUpdateData) => {
-            syncService.receiveRepoUpdate(repoUpdate);
+        let repoUpdateHandler = (repoUpdate: RepoUpdateData, requestId?: string) => {
+            syncService.receiveRepoUpdate(repoUpdate, requestId);
         };
         try {
             await pamet.storageService.loadProject(

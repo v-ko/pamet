@@ -193,13 +193,14 @@ test('serializes commits and preserves newer local edits during reconciliation',
             id: 'c1', parent_id: '', message: 'first edit', timestamp: 1,
             snapshot_hash: 'h1', delta_data: firstDelta.data,
         };
+        const firstRequestId = commit.mock.calls[0][3]?.requestId;
         service.receiveRepoUpdate({
             commitGraph: {
                 branches: [{ name: 'main', head_commit_id: 'c1' }],
                 commits: [{ id: 'c1', parent_id: '', message: 'first edit', timestamp: 1, snapshot_hash: 'h1' }],
             },
             upsertedCommits: [firstCommit],
-        });
+        }, firstRequestId);
         expect(commit).toHaveBeenCalledTimes(1);
         expect(appActions.setSaveStatus).not.toHaveBeenLastCalledWith(pamet.appViewState, 'saved');
         await jest.advanceTimersByTimeAsync(10000);
@@ -210,6 +211,7 @@ test('serializes commits and preserves newer local edits during reconciliation',
         await jest.advanceTimersByTimeAsync(0);
         expect(commit).toHaveBeenCalledTimes(2);
         expect(commit.mock.calls[1][2]).toBe('second edit');
+        const secondRequestId = commit.mock.calls[1][3]?.requestId;
         resolveSecond({ commit: {
             id: 'c2', parent_id: 'c1', message: 'second edit', timestamp: 2,
             snapshot_hash: 'h2', delta_data: secondDelta.data,
@@ -226,7 +228,7 @@ test('serializes commits and preserves newer local edits during reconciliation',
                 id: 'c2', parent_id: 'c1', message: 'second edit', timestamp: 2,
                 snapshot_hash: 'h2', delta_data: secondDelta.data,
             }],
-        });
+        }, secondRequestId);
         await jest.advanceTimersByTimeAsync(0);
 
         expect(store.findOne({ id: 'first' })).toBeDefined();
@@ -358,4 +360,208 @@ test('DesktopStorageAddon.onRemoteDelta produces derived CardNote link updates f
         text: 'renamed',
         page_ref: { id: 'p1', path: 'renamed.canvas.html' },
     });
+});
+
+test('reconciles without backward jumps when Comlink resolves before BroadcastChannel and preserves in-flight work across external updates', async () => {
+    jest.useFakeTimers();
+    const p0 = pageEntity('p1');
+    const p0Init = {
+        id: 'c0', parent_id: '', message: 'init', timestamp: 0,
+        snapshot_hash: 'h0', delta_data: Delta.fromChanges([Change.create(p0)]).data,
+    };
+    const initGraph = {
+        branches: [{ name: 'main', head_commit_id: 'c0' }],
+        commits: [{ id: 'c0', parent_id: '', message: 'init', timestamp: 0, snapshot_hash: 'h0' }],
+    };
+
+    const resolvers: Array<(v: any) => void> = [];
+    const commit = jest.fn().mockImplementation(() => new Promise(resolve => { resolvers.push(resolve); }));
+    const storage = storageProxy({
+        commit,
+        getCommitGraph: jest.fn().mockResolvedValue(initGraph),
+        getCommits: jest.fn().mockResolvedValue([p0Init]),
+    });
+    const store = new InMemoryStore();
+    const service = new OptimisticProjectSyncService(store, storage, 'proj', 'main');
+
+    const moveTo = (from: Page, path: string) => {
+        const next = from.copy();
+        next.path = path;
+        const delta = Delta.fromChanges([Change.update(from, next)]);
+        store.applyDelta(delta, 'local');
+        service.trackDelta(delta);
+        service.saveUncommittedChanges(`move to ${path}`);
+        return { next, delta };
+    };
+
+    try {
+        await service.initialize();
+
+        // 1. Move p1 twice in quick succession: P0 -> P1 (in flight), then P1 -> P2 (staged).
+        const { next: p1, delta: d1 } = moveTo(p0, 'p1-step1.canvas.html');
+        await jest.advanceTimersByTimeAsync(100);
+        expect(commit).toHaveBeenCalledTimes(1);
+        const r1 = commit.mock.calls[0][3].requestId;
+
+        const { next: p2, delta: d2 } = moveTo(p1, 'p1-step2.canvas.html');
+        await jest.advanceTimersByTimeAsync(100);
+        expect(commit).toHaveBeenCalledTimes(1);
+
+        // 2. Comlink resolves c1 BEFORE repoUpdate1 arrives -> OPSS immediately flushes c2.
+        const c1 = { id: 'c1', parent_id: 'c0', message: 's1', timestamp: 1, snapshot_hash: 'h1', delta_data: d1.data };
+        resolvers[0]({ type: 'commit', commit: c1 });
+        await jest.advanceTimersByTimeAsync(0);
+        expect(commit).toHaveBeenCalledTimes(2);
+        const r2 = commit.mock.calls[1][3].requestId;
+
+        // 3. Now repoUpdate1 arrives on BroadcastChannel: UI must stay at P2 (never jump back to P1!).
+        service.receiveRepoUpdate({
+            commitGraph: {
+                branches: [{ name: 'main', head_commit_id: 'c1' }],
+                commits: [...initGraph.commits, { id: 'c1', parent_id: 'c0', message: 's1', timestamp: 1, snapshot_hash: 'h1' }],
+            },
+            upsertedCommits: [c1],
+        }, r1);
+        expect((store.findOne({ id: 'p1' }) as Page).path).toBe('p1-step2.canvas.html');
+
+        // 4. A foreign-tab update (unrecognized requestId) arrives while c2 is still in flight: both survive.
+        const extPage = pageEntity('ext');
+        const extCommit = {
+            id: 'c_ext', parent_id: 'c1', message: 'external', timestamp: 2,
+            snapshot_hash: 'h_ext', delta_data: Delta.fromChanges([Change.create(extPage)]).data,
+        };
+        service.receiveRepoUpdate({
+            commitGraph: {
+                branches: [{ name: 'main', head_commit_id: 'c_ext' }],
+                commits: [
+                    ...initGraph.commits,
+                    { id: 'c1', parent_id: 'c0', message: 's1', timestamp: 1, snapshot_hash: 'h1' },
+                    { id: 'c_ext', parent_id: 'c1', message: 'external', timestamp: 2, snapshot_hash: 'h_ext' },
+                ],
+            },
+            upsertedCommits: [extCommit],
+        }, 'foreign-tab-1');
+        expect(store.findOne({ id: 'ext' })).toBeDefined();
+        expect((store.findOne({ id: 'p1' }) as Page).path).toBe('p1-step2.canvas.html');
+
+        // 5. c2 completes and its repoUpdate arrives cleanly.
+        const c2 = { id: 'c2', parent_id: 'c_ext', message: 's2', timestamp: 3, snapshot_hash: 'h2', delta_data: d2.data };
+        resolvers[1]({ type: 'commit', commit: c2 });
+        await jest.advanceTimersByTimeAsync(0);
+        // Once the RPC resolves, hasUnsavedChanges() is false even before repoUpdate2 arrives.
+        expect(service.hasUnsavedChanges()).toBe(false);
+        service.receiveRepoUpdate({
+            commitGraph: {
+                branches: [{ name: 'main', head_commit_id: 'c2' }],
+                commits: [
+                    ...initGraph.commits,
+                    { id: 'c1', parent_id: 'c0', message: 's1', timestamp: 1, snapshot_hash: 'h1' },
+                    { id: 'c_ext', parent_id: 'c1', message: 'external', timestamp: 2, snapshot_hash: 'h_ext' },
+                    { id: 'c2', parent_id: 'c_ext', message: 's2', timestamp: 3, snapshot_hash: 'h2' },
+                ],
+            },
+            upsertedCommits: [c2],
+        }, r2);
+        await jest.advanceTimersByTimeAsync(0);
+
+        expect((store.findOne({ id: 'p1' }) as Page).path).toBe(p2.path);
+        expect(store.findOne({ id: 'ext' })).toBeDefined();
+        expect(service.hasUnsavedChanges()).toBe(false);
+
+        // 6. Same-entity collision: external converges A->B while local r3 (A->B) is in flight,
+        //    and worker returns commit: null -> must NOT roll p1 back to A.
+        const p2b = p2.copy();
+        p2b.path = 'converged.canvas.html';
+        const d3 = Delta.fromChanges([Change.update(p2, p2b)]);
+        store.applyDelta(d3, 'local');
+        service.trackDelta(d3);
+        service.saveUncommittedChanges('converge');
+        await jest.advanceTimersByTimeAsync(100);
+        expect(commit).toHaveBeenCalledTimes(3);
+
+        const cExtConv = {
+            id: 'c_conv', parent_id: 'c2', message: 'ext converge', timestamp: 4,
+            snapshot_hash: 'h_conv', delta_data: d3.data,
+        };
+        service.receiveRepoUpdate({
+            commitGraph: {
+                branches: [{ name: 'main', head_commit_id: 'c_conv' }],
+                commits: [
+                    ...initGraph.commits,
+                    { id: 'c1', parent_id: 'c0', message: 's1', timestamp: 1, snapshot_hash: 'h1' },
+                    { id: 'c_ext', parent_id: 'c1', message: 'external', timestamp: 2, snapshot_hash: 'h_ext' },
+                    { id: 'c2', parent_id: 'c_ext', message: 's2', timestamp: 3, snapshot_hash: 'h2' },
+                    { id: 'c_conv', parent_id: 'c2', message: 'ext converge', timestamp: 4, snapshot_hash: 'h_conv' },
+                ],
+            },
+            upsertedCommits: [cExtConv],
+        });
+        resolvers[2]({ type: 'commit', commit: null });
+        await jest.advanceTimersByTimeAsync(0);
+        expect((store.findOne({ id: 'p1' }) as Page).path).toBe('converged.canvas.html');
+
+        // 7. Same-entity collision during debounce (_stagedChanges): local renames to 'local-win',
+        //    external renames to 'ext-mid' before debounce fires -> UI stays at 'local-win' and
+        //    staged delta rebases to 'ext-mid' -> 'local-win'.
+        const pLocal = p2b.copy();
+        pLocal.path = 'local-win.canvas.html';
+        const dStaged = Delta.fromChanges([Change.update(p2b, pLocal)]);
+        store.applyDelta(dStaged, 'local');
+        service.trackDelta(dStaged);
+        service.saveUncommittedChanges('staged rename');
+
+        const pExtMid = p2b.copy();
+        pExtMid.path = 'ext-mid.canvas.html';
+        const cExtMid = {
+            id: 'c_mid', parent_id: 'c_conv', message: 'ext mid', timestamp: 5,
+            snapshot_hash: 'h_mid', delta_data: Delta.fromChanges([Change.update(p2b, pExtMid)]).data,
+        };
+        service.receiveRepoUpdate({
+            commitGraph: {
+                branches: [{ name: 'main', head_commit_id: 'c_mid' }],
+                commits: [
+                    ...initGraph.commits,
+                    { id: 'c1', parent_id: 'c0', message: 's1', timestamp: 1, snapshot_hash: 'h1' },
+                    { id: 'c_ext', parent_id: 'c1', message: 'external', timestamp: 2, snapshot_hash: 'h_ext' },
+                    { id: 'c2', parent_id: 'c_ext', message: 's2', timestamp: 3, snapshot_hash: 'h2' },
+                    { id: 'c_conv', parent_id: 'c2', message: 'ext converge', timestamp: 4, snapshot_hash: 'h_conv' },
+                    { id: 'c_mid', parent_id: 'c_conv', message: 'ext mid', timestamp: 5, snapshot_hash: 'h_mid' },
+                ],
+            },
+            upsertedCommits: [cExtMid],
+        });
+        expect((store.findOne({ id: 'p1' }) as Page).path).toBe('local-win.canvas.html');
+        await jest.advanceTimersByTimeAsync(100);
+        expect(commit).toHaveBeenCalledTimes(4);
+        // Rebased staged delta carries reverse='ext-mid' -> forward='local-win'.
+        expect(commit.mock.calls[3][1].p1[1]).toEqual({ path: 'ext-mid.canvas.html' });
+        expect(commit.mock.calls[3][1].p1[2]).toEqual({ path: 'local-win.canvas.html' });
+        const r4 = commit.mock.calls[3][3].requestId;
+        const c4 = {
+            id: 'c4', parent_id: 'c_mid', message: 'staged rename', timestamp: 6,
+            snapshot_hash: 'h4', delta_data: commit.mock.calls[3][1],
+        };
+        resolvers[3]({ type: 'commit', commit: c4 });
+        service.receiveRepoUpdate({
+            commitGraph: {
+                branches: [{ name: 'main', head_commit_id: 'c4' }],
+                commits: [
+                    ...initGraph.commits,
+                    { id: 'c1', parent_id: 'c0', message: 's1', timestamp: 1, snapshot_hash: 'h1' },
+                    { id: 'c_ext', parent_id: 'c1', message: 'external', timestamp: 2, snapshot_hash: 'h_ext' },
+                    { id: 'c2', parent_id: 'c_ext', message: 's2', timestamp: 3, snapshot_hash: 'h2' },
+                    { id: 'c_conv', parent_id: 'c2', message: 'ext converge', timestamp: 4, snapshot_hash: 'h_conv' },
+                    { id: 'c_mid', parent_id: 'c_conv', message: 'ext mid', timestamp: 5, snapshot_hash: 'h_mid' },
+                    { id: 'c4', parent_id: 'c_mid', message: 'staged rename', timestamp: 6, snapshot_hash: 'h4' },
+                ],
+            },
+            upsertedCommits: [c4],
+        }, r4);
+        await jest.advanceTimersByTimeAsync(0);
+        expect((store.findOne({ id: 'p1' }) as Page).path).toBe('local-win.canvas.html');
+    } finally {
+        await service.flushAndDispose();
+        jest.clearAllTimers();
+        jest.useRealTimers();
+    }
 });
