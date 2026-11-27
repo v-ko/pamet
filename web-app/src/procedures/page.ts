@@ -216,7 +216,7 @@ export async function pasteInternal(
         const extension = mapMimeTypeToFileExtension(finalImageBlob.type);
         const imagePath = `images/pasted_image-${timestamp}.${extension}`;
 
-        note = CardNote.createNew({pageId: pageId});
+        note = CardNote.createNew({parent_id: pageId});
         const currentProjectId = pamet.appViewState.currentProjectId;
         if (!currentProjectId) {
             throw new Error('No current project set when pasting image');
@@ -285,7 +285,7 @@ export async function pasteSpecial(
             // await new Promise(resolve => setTimeout(resolve, 1000));
 
             if (item.type === 'text') {
-                let note = CardNote.createNew({pageId: pageId});
+                let note = CardNote.createNew({parent_id: pageId});
                 note.content.text = item.text?.trim();
 
                 let rect = note.rect();

@@ -46,7 +46,7 @@ class PageActions {
     const center = state.viewport.realCenter();
 
     // Create header note
-    const header = CardNote.createNew({ pageId });
+    const header = CardNote.createNew({ parent_id: pageId });
     header.content.text = 'Project links index (double-click to generate missing links, for e.g. new pages)';
     header.metadata.is_project_index_header = true;
     // Use surface styling for the header
@@ -306,7 +306,7 @@ class PageActions {
   @action
   startNoteCreation(state: PageViewState, realPosition: Point2D) {
     let pixSpacePosition = state.viewport.projectPoint(realPosition);
-    let note = CardNote.createNew({ pageId: state.page().id });
+    let note = CardNote.createNew({ parent_id: state.page().id });
     let noteRect = note.rect()
     noteRect.setTopLeft(realPosition)
     note.setRect(noteRect)

@@ -16,12 +16,12 @@ export interface CardNoteLayout {
 
 @entityType('CardNote')
 export class CardNote extends Note {
-    static createNew(props: Partial<NoteData> & { pageId: string }): Note {
+    static createNew(props: Partial<NoteData> & Pick<NoteData, 'parent_id'>): Note {
         let id = getEntityId()
 
         let noteData: NoteData = {
             id: id,
-            parent_id: props.pageId,
+            parent_id: props.parent_id,
             content: {
                 text: ''
             },

@@ -31,7 +31,7 @@ class ProjectActions {
     pamet.insertPage(page)
 
     // Add a "Press H for help" note in the center
-    let note = CardNote.createNew({ pageId: page.id })
+    let note = CardNote.createNew({ parent_id: page.id })
     note.content.text = 'Press H for help'
     let noteRect = note.rect()
     noteRect.setSize(minimalNonelidedSize(note))
