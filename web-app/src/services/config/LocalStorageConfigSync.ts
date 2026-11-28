@@ -37,7 +37,7 @@ export class LocalStorageConfigSync extends SyncedStore {
         }
 
         if (entities.length > 0) {
-            this.store.loadData(entities, 'remote');
+            this.store.loadData(entities, this.origin);
         }
 
         // Listen for cross-tab updates

@@ -28,12 +28,12 @@ from sivkit.storage.commit import Commit, CommitMetadata
 from sivkit.storage.commit_graph import BranchMetadata
 from sivkit.storage.fs.names import UnsafeName
 from sivkit.storage.fs.ops import Conflict, UnsafePath
-from sivkit.storage.starlette_sync import StarletteSyncEndpoint
 from sivkit.storage.store_sync_service import SCHEMA_VERSION_HEADER
 from sivkit.storage.vcs_adapter import InternalRepoUpdate, SchemaVersionMismatchError
 from starlette.websockets import WebSocket, WebSocketState
 
 import pamet
+from pamet.model.config import ProjectProperties
 from pamet.services.desktop_storage_service import (
     ProjectNotLoadedError,
     StorageClosingError,
@@ -229,15 +229,28 @@ async def load_project(project_id: str, payload: dict | None = Body(default=None
         log.error("Bridge load_project failed (too large): %s", exc)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    # The client must receive the project's config before the load returns.
-    future = storage_service.config_sync_service.last_push_future
-    if future is not None:
-        await asyncio.shield(future)
     _project_runtime(project_id)
-    log.info(
-        "bridge load_project: config sync complete for %s, returning 200", project_id
-    )
+    log.info("bridge load_project: project %s open, returning 200", project_id)
     return {"ok": True}
+
+
+@desktop_router.get(
+    "/desktop/projects/{project_id}/properties",
+    dependencies=[Depends(require_desktop_auth)],
+)
+async def get_project_properties(project_id: str):
+    """Return authoritative ProjectProperties for an open desktop project."""
+    _project_runtime(project_id)
+    storage_service = pamet.desktop_storage_service()
+    props = storage_service.config_store.find_one(
+        id=ProjectProperties.id_for_project(project_id)
+    )
+    if props is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project properties not found for '{project_id}'",
+        )
+    return {"properties": dump_to_dict(props)}
 
 
 @desktop_router.delete(
@@ -272,8 +285,7 @@ async def config_store_ws(ws: WebSocket):
     if dss.closing:
         await ws.close(code=1001, reason="Desktop storage is closing")
         return
-    endpoint = StarletteSyncEndpoint(sync_service=dss.config_sync_service)
-    task = asyncio.create_task(endpoint.serve(ws))
+    task = asyncio.create_task(dss.config_sync_endpoint.serve(ws))
     ended_by_storage = False
 
     def end() -> None:

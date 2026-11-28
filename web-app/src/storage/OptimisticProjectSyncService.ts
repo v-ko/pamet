@@ -1,6 +1,7 @@
 import { getLogger } from "sivkit/logging";
 import { Store } from "sivkit/storage/domain-store/BaseStore";
 import { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
+import { Origin } from "sivkit/storage/domain-store/Origin";
 import { Change } from "sivkit/model/Change";
 import { Delta } from "sivkit/model/Delta";
 import { CommitGraph } from "sivkit/storage/version-control/CommitGraph";
@@ -38,6 +39,7 @@ export type CloseOutcome = 'completed' | 'failed' | 'timed out';
  * The store's onChange callback is the view model's concern.
  */
 export class OptimisticProjectSyncService {
+    readonly origin: Origin = new Origin('OptimisticProjectSyncService');
     private _store: Store;
     private _storageService: StorageServiceProxy;
     private _projectId: string;
@@ -116,7 +118,7 @@ export class OptimisticProjectSyncService {
 
         const syncDelta = computeRepoSyncDelta(emptyLocalGraph, remoteGraph, upsertedCommits, this._currentBranch);
         if (syncDelta) {
-            this._store.applyDelta(syncDelta, 'remote');
+            this._store.applyDelta(syncDelta, this.origin);
         }
 
         this._localCommitGraph = remoteGraph;
@@ -126,11 +128,11 @@ export class OptimisticProjectSyncService {
     }
 
     /**
-     * Record a delta for later commit. Skips remote-origin deltas.
+     * Record a delta for later commit. Skips deltas applied by this sync service.
      * Designed to be called directly from store.onChanges.
      */
-    trackDelta(delta: Delta, origin?: string) {
-        if (this._disposed || this._closing || origin === 'remote') {
+    trackDelta(delta: Delta, origin?: Origin) {
+        if (this._disposed || this._closing || origin === this.origin) {
             return;
         }
         if (!delta.isEmpty()) {
@@ -317,7 +319,7 @@ export class OptimisticProjectSyncService {
 
     @action({ name: 'revertSkippedLocalDelta', issuer: 'service' })
     private _revertSkippedLocalDelta(delta: Delta) {
-        this._store.applyDelta(delta.reversed(), 'remote', true);
+        this._store.applyDelta(delta.reversed(), this.origin, true);
     }
 
     private _hasSaveErrors(): boolean {
@@ -526,7 +528,7 @@ export class OptimisticProjectSyncService {
             }
             const finalDelta = Delta.fromChanges(netChanges);
             if (!finalDelta.isEmpty()) {
-                this._store.applyDelta(finalDelta, 'remote', true);
+                this._store.applyDelta(finalDelta, this.origin, true);
             }
 
             this._localCommitGraph = remoteGraph;

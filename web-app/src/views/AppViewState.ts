@@ -51,6 +51,7 @@ export interface PametStorageState {
   service: StorageProxyState;
   saveStatus: SaveStatus;
   saveError: string | null;
+  configSaveError: string | null;
   backend: DesktopStorageStateData | null;
   backendConnected: boolean | null;
   projects: Record<string, ProjectStorageStateData>;
@@ -77,6 +78,7 @@ export class AppViewState {
     service: createInitialStorageProxyState(),
     saveStatus: 'saved',
     saveError: null,
+    configSaveError: null,
     backend: null,
     backendConnected: null,
     projects: {},
@@ -89,7 +91,12 @@ export class AppViewState {
 
   get saveStatus(): SaveStatus {
     const fs = this.currentStorageProject?.filesystem;
-    if (this.storageState.backendConnected === false || this.storageState.saveError || Object.keys(fs?.errors ?? {}).length) return 'error';
+    if (
+      this.storageState.backendConnected === false ||
+      this.storageState.saveError ||
+      this.storageState.configSaveError ||
+      Object.keys(fs?.errors ?? {}).length
+    ) return 'error';
     if (fs?.saving) return 'saving';
     return this.storageState.saveStatus;
   }
@@ -135,12 +142,12 @@ export class AppViewState {
       ? `History problem: ${historyState.problem.message}. Open the history panel and click History problem.`
       : null;
     return [
-      ...(this.storageState.backendConnected === false ? ['Backend state connection lost; reload to reconnect.'] : []),
+      ...(this.storageState.backendConnected === false ? ['Backend state connection lost; reconnecting...'] : []),
       ...this.storageState.service.errors.map(error => error.message),
       ...Object.values(this.storageState.backend?.config_errors ?? {}),
       ...Object.values(project?.filesystem?.errors ?? {}).map(error => `${error.path}: ${error.message}`),
       ...Object.values(project?.filesystem?.problems ?? {}).map(problem => (problem.path ? `${problem.path}: ${problem.reason}` : problem.reason)),
-      ...[project?.backup?.error, this.storageState.saveError, historyProblem]
+      ...[project?.backup?.error, this.storageState.saveError, this.storageState.configSaveError, historyProblem]
         .filter((message): message is string => !!message),
     ];
   }

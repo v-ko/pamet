@@ -109,7 +109,8 @@ async function initializeDesktopApp() {
     const configSync = new WebSocketSyncedStore({
         role: 'receiver',
         url: wsUrl,
-        onDisconnected: () => appActions.setBackendStorageConnected(appViewState, false),
+        onConnectionStateChanged: (connected) =>
+            appActions.setBackendStorageConnected(appViewState, connected),
     });
     await pamet.setupConfigStore(configSync);
     appActions.setBackendStorageConnected(appViewState, true);

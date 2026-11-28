@@ -10,7 +10,8 @@ from typing import Any, Literal, TypeVar
 
 from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
-from sivkit.storage.websocket_sync_service import WebSocketSyncService
+from sivkit.storage.origin import Origin
+from sivkit.storage.starlette_sync import StarletteSyncEndpoint
 
 from pamet.model.config import ProjectProperties
 from pamet.model.page import Page
@@ -71,7 +72,7 @@ class DesktopStorageService:
             resolve_project_path=self._resolve_project_path,
             on_state_changed=self._publish_app_state,
         )
-        self._config_sync_service = WebSocketSyncService(
+        self._config_sync_endpoint = StarletteSyncEndpoint(
             self._config_store, role="authority"
         )
 
@@ -188,8 +189,8 @@ class DesktopStorageService:
             project.pfm.close_stream()
 
     @property
-    def config_sync_service(self) -> WebSocketSyncService:
-        return self._config_sync_service
+    def config_sync_endpoint(self) -> StarletteSyncEndpoint:
+        return self._config_sync_endpoint
 
     @property
     def config_store(self) -> InMemoryStore:
@@ -200,9 +201,9 @@ class DesktopStorageService:
         project = self._projects.get(project_id)
         return project.root if project is not None and project.pfm is not None else None
 
-    def _on_config_changes(self, delta: Delta, origin: str | None = None) -> None:
+    def _on_config_changes(self, delta: Delta, origin: Origin | None = None) -> None:
         """Chained config store callback: persist to disk + react to settings."""
-        if origin == "remote" and any(
+        if self._config_sync_endpoint.owns_origin(origin) and any(
             is_service_state_id(change.entity_id)
             or change.forward_component.get("type_name")
             in {"DesktopStorageState", "ProjectStorageState"}

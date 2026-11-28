@@ -177,13 +177,13 @@ test('serializes commits and preserves newer local edits during reconciliation',
 
     try {
         await service.initialize();
-        store.applyDelta(firstDelta, 'local');
+        store.applyDelta(firstDelta);
         service.trackDelta(firstDelta);
         service.saveUncommittedChanges('first edit');
         await jest.advanceTimersByTimeAsync(100);
         expect(commit).toHaveBeenCalledTimes(1);
 
-        store.applyDelta(secondDelta, 'local');
+        store.applyDelta(secondDelta);
         service.trackDelta(secondDelta);
         service.saveUncommittedChanges('second edit');
         await jest.advanceTimersByTimeAsync(100);
@@ -383,13 +383,13 @@ test('reconciles without backward jumps when Comlink resolves before BroadcastCh
     });
     const store = new InMemoryStore();
     const service = new OptimisticProjectSyncService(store, storage, 'proj', 'main');
+    store.addOnChangesCallback((d, origin) => service.trackDelta(d, origin));
 
     const moveTo = (from: Page, path: string) => {
         const next = from.copy();
         next.path = path;
         const delta = Delta.fromChanges([Change.update(from, next)]);
-        store.applyDelta(delta, 'local');
-        service.trackDelta(delta);
+        store.applyDelta(delta);
         service.saveUncommittedChanges(`move to ${path}`);
         return { next, delta };
     };
@@ -473,7 +473,7 @@ test('reconciles without backward jumps when Comlink resolves before BroadcastCh
         const p2b = p2.copy();
         p2b.path = 'converged.canvas.html';
         const d3 = Delta.fromChanges([Change.update(p2, p2b)]);
-        store.applyDelta(d3, 'local');
+        store.applyDelta(d3);
         service.trackDelta(d3);
         service.saveUncommittedChanges('converge');
         await jest.advanceTimersByTimeAsync(100);
@@ -506,7 +506,7 @@ test('reconciles without backward jumps when Comlink resolves before BroadcastCh
         const pLocal = p2b.copy();
         pLocal.path = 'local-win.canvas.html';
         const dStaged = Delta.fromChanges([Change.update(p2b, pLocal)]);
-        store.applyDelta(dStaged, 'local');
+        store.applyDelta(dStaged);
         service.trackDelta(dStaged);
         service.saveUncommittedChanges('staged rename');
 

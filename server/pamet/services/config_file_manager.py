@@ -17,6 +17,7 @@ from sivkit.libs.model import UnknownFieldBuffer, dump_to_dict, load_from_dict
 from sivkit.storage.delta import Delta
 from sivkit.storage.fs.ops import Conflict
 from sivkit.storage.in_memory_store import InMemoryStore
+from sivkit.storage.origin import Origin
 
 from pamet.desktop_app.config import (
     PAMET_CONFIG_DIR,
@@ -58,7 +59,7 @@ class ConfigFileManager:
         self._unknown_fields = UnknownFieldBuffer()
         self._closed = False
 
-    def on_changes(self, delta: Delta, origin: str | None = None) -> None:
+    def on_changes(self, delta: Delta, origin: Origin | None = None) -> None:
         """Called by the config store whenever entities change.
 
         Resolve paths and serialize on the loop. File operations run in submission

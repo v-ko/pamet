@@ -92,6 +92,11 @@ class AppActions {
     }
 
     @action({ issuer: 'service' })
+    setConfigSaveError(state: AppViewState, message: string | null) {
+        state.storageState.configSaveError = message;
+    }
+
+    @action({ issuer: 'service' })
     setSaveStatus(state: AppViewState, saveStatus: SaveStatus) {
         state.storageState.saveStatus = saveStatus;
     }

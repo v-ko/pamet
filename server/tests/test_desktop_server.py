@@ -155,21 +155,29 @@ def test_project_round_trip(tmp_path, run_on_qt, monkeypatch):
             return await asyncio.to_thread(call, method, path, body)
 
         try:
-            async with connect(
-                f"ws://127.0.0.1:{port}/config/store/ws",
-                additional_headers=auth_cookie(server),
-            ) as ws:
+            async with (
+                connect(
+                    f"ws://127.0.0.1:{port}/config/store/ws",
+                    additional_headers=auth_cookie(server),
+                ) as ws,
+                connect(
+                    f"ws://127.0.0.1:{port}/config/store/ws",
+                    additional_headers=auth_cookie(server),
+                ) as ws2,
+            ):
                 initial = json.loads(await ws.recv())
+                initial2 = json.loads(await ws2.recv())
                 assert "desktop-storage-state" in {
                     entity["id"] for entity in initial["entities"]
                 }
+                assert initial2["type"] == "full_state"
                 server_seq = initial["seq"]
                 pushed = {}
                 acks = asyncio.Queue()
-                received_push, acking = asyncio.Event(), asyncio.Event()
+                project_open = asyncio.Event()
 
-                # Plays the web app's config sync: collects pushes and acks them
-                # once the test sets `acking`.
+                # Plays the web app's config sync; ws2 stays connected without ACKing
+                # to prove a paused second tab never blocks PUT /bridge or fan-out.
                 async def client():
                     nonlocal server_seq
                     async for raw in ws:
@@ -180,29 +188,34 @@ def test_project_round_trip(tmp_path, run_on_qt, monkeypatch):
                             server_seq = msg["seq"]
                             for entity_id, _, forward in msg["delta"].values():
                                 pushed.setdefault(entity_id, {}).update(forward)
-                            received_push.set()
-                            await acking.wait()
+                            if (
+                                pushed.get("project-storage-state-p", {}).get("phase")
+                                == "open"
+                            ):
+                                project_open.set()
                             await ws.send(
                                 json.dumps({"type": "ack", "seq": server_seq})
                             )
 
                 reader = asyncio.create_task(client())
 
-                # Opening returns after the client acknowledges the project's config.
+                # Opening returns immediately without waiting on any WS tab's ACK,
+                # exposes authoritative ProjectProperties over HTTP, and delivers
+                # ProjectProperties before ProjectStorageState(open) over WS.
                 bridge = "/desktop/projects/p/bridge"
                 ok = (200, {"ok": True})
-                opening = asyncio.create_task(
-                    http("PUT", bridge, {"uri": project.as_uri()})
+                assert await http("PUT", bridge, {"uri": project.as_uri()}) == ok
+                props_status, props_body = await http(
+                    "GET", "/desktop/projects/p/properties"
                 )
-                await asyncio.wait_for(received_push.wait(), 5)
-                await asyncio.sleep(0.1)
-                assert not opening.done()
-                acking.set()
-                assert await opening == ok
+                assert props_status == 200
+                assert props_body["properties"]["id"] == "project-props-p"
+                assert props_body["properties"]["home_page_id"] == page.id
+                await asyncio.wait_for(project_open.wait(), 5)
                 props_id = "project-props-p"
                 title = pushed[props_id]["title"]
 
-                # The ACK accepts the edit in memory; disk persistence is queued.
+                # The ACK accepts the edit in memory, fans out to ws2, and queues disk persistence.
                 change = [props_id, {"title": title}, {"title": "Renamed"}]
                 await ws.send(
                     json.dumps(
@@ -215,6 +228,17 @@ def test_project_round_trip(tmp_path, run_on_qt, monkeypatch):
                     )
                 )
                 assert await asyncio.wait_for(acks.get(), 5) == 1
+                # Drain ws2 until it sees the fanned-out rename from ws.
+                seen_rename_on_ws2 = False
+                async with asyncio.timeout(5):
+                    while not seen_rename_on_ws2:
+                        msg2 = json.loads(await ws2.recv())
+                        if (
+                            msg2["type"] == "delta"
+                            and props_id in msg2["delta"]
+                            and msg2["delta"][props_id][2].get("title") == "Renamed"
+                        ):
+                            seen_rename_on_ws2 = True
                 await server._storage_service._config_file_manager.flush(props_id)
                 properties = (project / ".pamet" / "properties.json").read_text()
                 assert json.loads(properties)["title"] == "Renamed"

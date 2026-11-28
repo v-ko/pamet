@@ -589,6 +589,23 @@ def test_project_teardown(dss, tmp_path, monkeypatch, backup_fails):
 
 
 def test_backend_state_is_read_only_and_not_persisted(dss, tmp_path):
+    class _FakeWebSocket:
+        def __init__(self) -> None:
+            self.sent: asyncio.Queue[dict] = asyncio.Queue()
+            self.incoming: asyncio.Queue[dict] = asyncio.Queue()
+
+        async def accept(self, subprotocol=None) -> None:
+            pass
+
+        async def send_json(self, data: dict) -> None:
+            self.sent.put_nowait(data)
+
+        async def receive_json(self) -> dict:
+            return await self.incoming.get()
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            pass
+
     async def check():
         await dss.load_project("p", tmp_path)
         try:
@@ -598,10 +615,25 @@ def test_backend_state_is_read_only_and_not_persisted(dss, tmp_path):
             assert state.backup["error"] == "backup denied"
             forged = state.copy()
             forged.backup = {**state.backup, "error": None}
+            forged_delta = Delta.from_changes([Change.update(state, forged)])
+
+            # A client connected through the multi-client config endpoint cannot
+            # overwrite backend service state; the store rolls back and keeps it.
+            ws = _FakeWebSocket()
+            serve_task = asyncio.create_task(dss.config_sync_endpoint.serve(ws))
+            full_state = await asyncio.wait_for(ws.sent.get(), timeout=2)
+            assert full_state["type"] == "full_state"
+            ws.incoming.put_nowait(
+                {
+                    "type": "delta",
+                    "seq": 1,
+                    "base_seq": full_state["seq"],
+                    "delta": forged_delta.asdict(),
+                }
+            )
             with pytest.raises(ValueError, match="read-only"):
-                dss.config_store.apply_delta(
-                    Delta.from_changes([Change.update(state, forged)]), origin="remote"
-                )
+                await asyncio.wait_for(serve_task, timeout=2)
+            assert dss.config_sync_endpoint.active_session_count == 0
             assert (
                 dss.config_store.find_one(id=state.id).backup["error"]
                 == "backup denied"

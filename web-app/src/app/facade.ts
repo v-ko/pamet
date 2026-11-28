@@ -3,7 +3,7 @@ import { AppViewState, SaveStatus } from "@/views/AppViewState";
 import { getLogger } from 'sivkit/logging';
 import { Change } from "sivkit/model/Change";
 import { PametSearchFilter, PametStore } from "@/storage/PametStore";
-import { Entity, EntityData } from "sivkit/model/Entity";
+import { Entity, EntityData, loadFromDict } from "sivkit/model/Entity";
 import { Note } from "@/model/Note";
 import { Arrow } from "@/model/Arrow";
 import { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
@@ -22,6 +22,7 @@ import { Keybinding, KeybindingService } from "@/services/KeybindingService";
 import { FocusManager } from "@/services/FocusManager";
 import { Delta } from "sivkit/model/Delta";
 import { SyncedStore } from "sivkit/storage/sync/SyncedStore";
+import { WebSocketSyncedStore } from "sivkit/storage/sync/WebSocketSyncedStore";
 import { switchProject } from "@/procedures/app";
 import { appActions } from "@/actions/app";
 import { replayActions } from "@/actions/replay";
@@ -41,6 +42,7 @@ import folderCloseIconUrl from "@/resources/icons/folder-close-line.svg";
 import folderLineIconUrl from "@/resources/icons/folder-line.svg";
 import { ThemeManager, ThemePreference, STORAGE_KEY_PREFERENCE } from "@/app/theme";
 import { Store } from "sivkit/storage/domain-store/BaseStore";
+import type { Origin } from "sivkit/storage/domain-store/Origin";
 
 const log = getLogger('facade');
 const completedActionsLogger = getLogger('User action completed');
@@ -102,6 +104,7 @@ export class PametFacade extends PametStore {
     private _projectSyncService: OptimisticProjectSyncService | null = null;
     private _appViewState: AppViewState | null = null;
     private _appConfigStore: InMemoryStore | null = null;
+    private _configSyncService: SyncedStore | null = null;
     private _storageService: StorageServiceProxy | null = null;
     private _historyAvailable = true;
     router: Router = new Router();
@@ -556,6 +559,10 @@ export class PametFacade extends PametStore {
         const allPages = Array.from(this.pages());
         await this.searchService.initializeIndices(allNotes, allPages);
 
+        // Fetch authoritative ProjectProperties from the desktop server for this
+        // bridge load before reading history settings or returning to switchProject().
+        await this._syncDesktopProjectProperties(projectId);
+
         this._applyHistorySetting(projectId);
 
         // Create the replay service for this project
@@ -627,17 +634,73 @@ export class PametFacade extends PametStore {
         await syncService.initialize();
 
         store.addOnChangesCallback((delta, origin) => {
-            if (origin !== 'remote') {
+            if (origin !== syncService.origin) {
                 const configDelta = Delta.fromChanges(Array.from(delta.changes()).filter(change => !isServiceStateId(change.entityId)));
-                if (!configDelta.isEmpty()) syncService.pushDelta(configDelta).catch((e) => {
-                    log.error('Error pushing config delta to sync service', e);
-                });
+                if (!configDelta.isEmpty()) {
+                    syncService.pushDelta(configDelta).then(() => {
+                        if (this._appViewState?.storageState.configSaveError) {
+                            appActions.setConfigSaveError(this._appViewState, null);
+                        }
+                    }).catch((e) => {
+                        log.error('Error pushing config delta to sync service', e);
+                        if (this._appViewState) {
+                            const detail = e instanceof Error ? e.message : String(e);
+                            appActions.setConfigSaveError(
+                                this._appViewState,
+                                `Settings change could not be saved (${detail}). Please retry once connected.`,
+                            );
+                        }
+                    });
+                }
             }
             this._configUpdateReaction(delta);
         });
 
         this._appConfigStore = store;
+        this._configSyncService = syncService;
         this._reflectBackendStorageState();
+    }
+
+    /**
+     * Fetch authoritative `ProjectProperties` for the currently opened desktop
+     * bridge load and reconcile them into `appConfigStore` without echoing back
+     * over WebSocket. Throws if the desktop backend cannot supply them so
+     * startup never proceeds with stale or missing config.
+     */
+    private async _syncDesktopProjectProperties(projectId: string): Promise<void> {
+        const store = this._appConfigStore;
+        const syncService = this._configSyncService;
+        if (!store || !(syncService instanceof WebSocketSyncedStore)) {
+            return;
+        }
+        const baseUrl = (window as any).PAMET_DESKTOP_API_BASE_URL as string | undefined;
+        const token = (window as any).PAMET_DESKTOP_ACCESS_TOKEN as string | undefined;
+        if (!baseUrl || !token) {
+            return;
+        }
+        const url = `${baseUrl}/desktop/projects/${encodeURIComponent(projectId)}/properties`;
+        const response = await fetch(url, {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+        });
+        if (!response.ok) {
+            throw new Error(
+                `Failed to load project properties (${response.status} ${response.statusText})`,
+            );
+        }
+        const payload = await response.json() as { properties?: Record<string, any> };
+        if (!payload?.properties) {
+            throw new Error('Desktop server returned empty project properties');
+        }
+        const authoritative = loadFromDict(payload.properties as any) as ProjectProperties;
+        const existing = store.findOne({ id: authoritative.id });
+        const change = existing
+            ? Change.update(existing, authoritative)
+            : Change.create(authoritative);
+        if (!change.isEmpty()) {
+            store.applyDelta(Delta.fromChanges([change]), syncService.origin, true);
+        }
     }
 
     projectStorageState(projectId: string) {
@@ -994,7 +1057,7 @@ export class PametFacade extends PametStore {
         await this.storageService.removeFile(currentProjectId, path);
     }
 
-    applyDelta(delta: Delta, origin?: string, skipIrrationalOperations: boolean = false): Delta {
+    applyDelta(delta: Delta, origin?: Origin, skipIrrationalOperations: boolean = false): Delta {
         // onChange fires once for the whole batch via applyDelta
         return this.currentProjectStore.applyDelta(delta, origin, skipIrrationalOperations);
     }
