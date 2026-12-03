@@ -34,6 +34,23 @@ export const MobileApp: React.FC = observer(() => {
     return () => sync.dispose();
   }, [sync]);
 
+  // Keep bottom sheets above the mobile virtual keyboard on iOS/Android
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const updateViewportHeight = () => {
+      document.documentElement.style.setProperty("--mobile-vvh", `${Math.round(vv.height)}px`);
+    };
+    updateViewportHeight();
+    vv.addEventListener("resize", updateViewportHeight);
+    vv.addEventListener("scroll", updateViewportHeight);
+    return () => {
+      vv.removeEventListener("resize", updateViewportHeight);
+      vv.removeEventListener("scroll", updateViewportHeight);
+      document.documentElement.style.removeProperty("--mobile-vvh");
+    };
+  }, []);
+
   const handleRequestQuickCreateAt = useCallback(
     (realPos: Point2D) => {
       setQuickCaptureTarget(realPos);

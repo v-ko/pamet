@@ -80,7 +80,7 @@ export class PhoneViewState {
   }
 
   get isReadOnlyCache(): boolean {
-    return this.projectSyncPhase === "cached" || this.projectSyncPhase === "offline";
+    return this.projectSyncPhase !== "live";
   }
 
   pushLog(line: string): void {

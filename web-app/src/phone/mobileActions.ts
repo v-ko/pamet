@@ -10,7 +10,9 @@
 import { runInAction } from "mobx";
 import { Point2D } from "sivkit/primitives/Point2D";
 import { Rectangle } from "sivkit/primitives/Rectangle";
-import { getEntityId } from "sivkit/model/Entity";
+import { dumpToDict, getEntityId, loadFromDict } from "sivkit/model/Entity";
+import { Change } from "sivkit/model/Change";
+import { Delta } from "sivkit/model/Delta";
 import { currentTime, timestamp } from "sivkit/util/base";
 import { CardNote } from "@/model/CardNote";
 import { Note } from "@/model/Note";
@@ -29,16 +31,33 @@ import {
 } from "@/app/constants";
 import type { MobileSyncController } from "./mobileSync";
 
+export const MIN_MOBILE_NOTE_WIDTH = 60;
+export const MIN_MOBILE_NOTE_HEIGHT = 40;
+
+const SAFE_EXTERNAL_URL_RE = /^(https?:|mailto:)/i;
+
+export function isSafeExternalUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return SAFE_EXTERNAL_URL_RE.test(trimmed);
+}
+
 export function clampViewportHeight(h: number): number {
   return Math.max(MIN_HEIGHT_SCALE, Math.min(MAX_HEIGHT_SCALE, h));
 }
 
 function assertWritable(sync: MobileSyncController): boolean {
   if (sync.state.isReadOnlyCache) {
-    sync.showToast("Viewing cached snapshot — connect to desktop to edit");
+    sync.showToast("Connect to desktop (live sync) to edit");
     return false;
   }
   return true;
+}
+
+function cloneNoteWithPatch(existing: Note, patch: Record<string, unknown>): Note {
+  // Preserve exact Note subclass (CardNote, ScriptNote, OtherPageListNote, etc.)
+  const serialized = dumpToDict(existing) as unknown as Record<string, unknown>;
+  return loadFromDict({ ...serialized, ...patch } as any) as Note;
 }
 
 export function createTextNoteAt(
@@ -90,7 +109,17 @@ export async function createImageNoteFromFile(
   if (!projectId || !pageId || !pageVS) return null;
 
   const uploaded = await sync.imageLoader.uploadImage(projectId, file);
-  const center = realPos ?? pageVS.viewportCenter;
+  // Re-verify project, page, and live writability after async upload completes.
+  if (
+    sync.state.activeProjectId !== projectId ||
+    sync.state.isReadOnlyCache ||
+    !sync.projectStore.findOne({ id: pageId, type: Page })
+  ) {
+    return null;
+  }
+  const activePageVS = sync.state.currentPageVS;
+  const center =
+    realPos ?? (activePageVS?.page().id === pageId ? activePageVS.viewportCenter : pageVS.viewportCenter);
 
   // Scale image card cleanly to ~320px max width while preserving aspect ratio.
   const maxDim = 320;
@@ -144,12 +173,12 @@ export function updateNoteContentAndStyle(
   }
 
   const nextStyle = {
+    ...data.style,
     color_role: patch.colorRole ?? data.style.color_role,
     background_color_role: patch.backgroundColorRole ?? data.style.background_color_role,
   };
 
-  const updated = new CardNote({
-    ...data,
+  const updated = cloneNoteWithPatch(existing, {
     content: nextContent,
     style: nextStyle,
     modified: timestamp(currentTime()),
@@ -168,14 +197,12 @@ export function commitNoteGeometry(
   const existing = sync.projectStore.findOne({ id: noteId, type: Note }) as Note | undefined;
   if (!existing) return false;
 
-  const data = existing.data();
-  const updated = new CardNote({
-    ...data,
+  const updated = cloneNoteWithPatch(existing, {
     geometry: [
       Math.round(rect.x),
       Math.round(rect.y),
-      Math.max(40, Math.round(rect.width)),
-      Math.max(30, Math.round(rect.height)),
+      Math.max(MIN_MOBILE_NOTE_WIDTH, Math.round(rect.width)),
+      Math.max(MIN_MOBILE_NOTE_HEIGHT, Math.round(rect.height)),
     ],
     modified: timestamp(currentTime()),
   });
@@ -188,17 +215,20 @@ export function deleteNote(sync: MobileSyncController, noteId: string): boolean 
   const existing = sync.projectStore.findOne({ id: noteId, type: Note }) as Note | undefined;
   if (!existing) return false;
 
-  // Also remove arrows anchored to this note so no dangling arrow references remain.
+  // Delete note and all anchored arrows atomically in a single Delta so undo
+  // and WSSS sync treat it as one reversible operation.
   const pageId = existing.parentId;
+  const changes: Change[] = [];
   const arrows = Array.from(
     sync.projectStore.find({ parentId: pageId, type: Arrow }),
   ) as Arrow[];
   for (const arrow of arrows) {
     if (arrow.headNoteId === noteId || arrow.tailNoteId === noteId) {
-      sync.projectStore.removeOne(arrow);
+      changes.push(Change.delete(arrow));
     }
   }
-  sync.projectStore.removeOne(existing);
+  changes.push(Change.delete(existing));
+  sync.projectStore.applyDelta(Delta.fromChanges(changes));
   selectNote(sync, null);
   return true;
 }
@@ -302,7 +332,11 @@ export function followNoteLink(sync: MobileSyncController, note: Note): boolean 
   }
   const url = note.content.url;
   if (url) {
-    window.open(url, "_blank", "noopener,noreferrer");
+    if (!isSafeExternalUrl(url)) {
+      sync.showToast("Blocked unsupported link scheme");
+      return false;
+    }
+    window.open(url.trim(), "_blank", "noopener,noreferrer");
     return true;
   }
   return false;

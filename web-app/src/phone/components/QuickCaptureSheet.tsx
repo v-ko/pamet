@@ -114,7 +114,6 @@ export const QuickCaptureSheet: React.FC<QuickCaptureSheetProps> = observer(
                 <input
                   type="file"
                   accept="image/*"
-                  capture="environment"
                   disabled={uploading}
                   onChange={handlePhotoSelected}
                   hidden

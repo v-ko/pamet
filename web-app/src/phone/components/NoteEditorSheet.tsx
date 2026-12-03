@@ -15,6 +15,7 @@ import type { MobileSyncController } from "../mobileSync";
 import {
   deleteNote,
   followNoteLink,
+  isSafeExternalUrl,
   updateNoteContentAndStyle,
 } from "../mobileActions";
 
@@ -57,6 +58,16 @@ export const NoteEditorSheet: React.FC<NoteEditorSheetProps> = observer(
       setFgRole(note.style.color_role || "onSurface");
     }, [noteId]);
 
+    // Auto-close if the edited note is removed remotely while open
+    useEffect(() => {
+      if (state.activeSheet === "note-edit" && noteId && !note) {
+        runInAction(() => {
+          state.editingNoteId = null;
+          state.activeSheet = "none";
+        });
+      }
+    }, [state, state.activeSheet, noteId, note]);
+
     if (state.activeSheet !== "note-edit" || !note) return null;
 
     const readOnly = state.isReadOnlyCache;
@@ -74,12 +85,24 @@ export const NoteEditorSheet: React.FC<NoteEditorSheetProps> = observer(
 
     const handleSave = () => {
       if (!readOnly) {
-        updateNoteContentAndStyle(sync, note.id, {
-          text,
-          url: url.trim(),
-          backgroundColorRole: bgRole,
-          colorRole: fgRole,
-        });
+        const trimmedUrl = url.trim();
+        const prevText = note.text ?? "";
+        const prevUrl = note.content.url ?? "";
+        const prevBgRole = note.style.background_color_role || "surface";
+        const prevFgRole = note.style.color_role || "onSurface";
+        const changed =
+          text !== prevText ||
+          trimmedUrl !== prevUrl ||
+          bgRole !== prevBgRole ||
+          fgRole !== prevFgRole;
+        if (changed) {
+          updateNoteContentAndStyle(sync, note.id, {
+            text,
+            url: trimmedUrl,
+            backgroundColorRole: bgRole,
+            colorRole: fgRole,
+          });
+        }
       }
       close();
     };
@@ -91,7 +114,7 @@ export const NoteEditorSheet: React.FC<NoteEditorSheetProps> = observer(
       setUploading(true);
       try {
         const uploaded = await sync.imageLoader.uploadImage(projectId, file);
-        updateNoteContentAndStyle(sync, note.id, {
+        const updated = updateNoteContentAndStyle(sync, note.id, {
           text,
           url: url.trim(),
           backgroundColorRole: bgRole,
@@ -103,7 +126,9 @@ export const NoteEditorSheet: React.FC<NoteEditorSheetProps> = observer(
             hash: uploaded.hash,
           },
         });
-        sync.showToast("Photo attached");
+        if (updated) {
+          sync.showToast("Photo attached");
+        }
       } catch (err) {
         sync.showToast(`Photo upload failed: ${err}`);
       } finally {
@@ -162,7 +187,7 @@ export const NoteEditorSheet: React.FC<NoteEditorSheetProps> = observer(
                   placeholder="https://…"
                   readOnly={readOnly}
                 />
-                {(url.trim() || note.content.page_ref?.id) && (
+                {(isSafeExternalUrl(url.trim()) || note.content.page_ref?.id) && (
                   <button
                     type="button"
                     className="pamet-pill-btn"
@@ -211,7 +236,6 @@ export const NoteEditorSheet: React.FC<NoteEditorSheetProps> = observer(
                     <input
                       type="file"
                       accept="image/*"
-                      capture="environment"
                       disabled={uploading}
                       onChange={handleAttachImage}
                       hidden

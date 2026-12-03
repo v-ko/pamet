@@ -48,7 +48,7 @@ export const MobileCanvasView: React.FC<MobileCanvasViewProps> = observer(
     const pageVS = state.currentPageVS;
     const containerRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
-    const fittedPageIdRef = useRef<string | null>(null);
+    const fittedPageRef = useRef<{ id: string; hadNotes: boolean } | null>(null);
     const [isDraggingElement, setIsDraggingElement] = useState(false);
 
     // Touch gesture controller lives for the component lifetime and reads live state via getters.
@@ -84,9 +84,7 @@ export const MobileCanvasView: React.FC<MobileCanvasViewProps> = observer(
           onDoubleTapEmpty: (realPos) => {
             onRequestQuickCreateAt(realPos);
           },
-          onCommitNoteGeometry: (noteId, rect) => {
-            commitNoteGeometry(sync, noteId, rect);
-          },
+          onCommitNoteGeometry: (noteId, rect) => commitNoteGeometry(sync, noteId, rect),
           onDragStateChange: (dragging) => setIsDraggingElement(dragging),
           vibrate: (ms) => {
             if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
@@ -110,6 +108,21 @@ export const MobileCanvasView: React.FC<MobileCanvasViewProps> = observer(
 
       const renderer = new DirectRenderer(ctx, pageVS);
       let settleTimer: ReturnType<typeof setTimeout> | null = null;
+      let rafId: number | null = null;
+      let needsCacheClear = true;
+
+      const scheduleRender = (clearCaches: boolean) => {
+        if (clearCaches) needsCacheClear = true;
+        if (rafId !== null) return;
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          if (needsCacheClear) {
+            needsCacheClear = false;
+            renderer.clearAllCaches();
+          }
+          renderer.renderCurrentPage();
+        });
+      };
 
       const syncCanvasSize = () => {
         const bounds = container.getBoundingClientRect();
@@ -120,15 +133,20 @@ export const MobileCanvasView: React.FC<MobileCanvasViewProps> = observer(
         runInAction(() => {
           pageVS.viewportGeometry = [0, 0, bounds.width, bounds.height];
         });
+        const pageId = pageVS.page().id;
+        const hasNotes = pageVS.noteViewStatesById.size > 0;
         const pendingFocusId = sync.state.pendingFocusNoteId;
         if (pendingFocusId && pageVS.noteViewStatesById.has(pendingFocusId)) {
-          fittedPageIdRef.current = pageVS.page().id;
+          fittedPageRef.current = { id: pageId, hadNotes: hasNotes };
           runInAction(() => {
             sync.state.pendingFocusNoteId = null;
           });
           centerOnNote(pageVS, pendingFocusId);
-        } else if (fittedPageIdRef.current !== pageVS.page().id) {
-          fittedPageIdRef.current = pageVS.page().id;
+        } else if (
+          fittedPageRef.current?.id !== pageId ||
+          (!fittedPageRef.current.hadNotes && hasNotes)
+        ) {
+          fittedPageRef.current = { id: pageId, hadNotes: hasNotes };
           fitPageToViewport(pageVS);
         }
       };
@@ -150,16 +168,15 @@ export const MobileCanvasView: React.FC<MobileCanvasViewProps> = observer(
           themeMode: pamet.themeManager.resolvedMode,
         }),
         (cur, prev) => {
-          if (!prev || cur.themeMode !== prev.themeMode || cur.renderIdx !== prev.renderIdx) {
-            renderer.clearAllCaches();
-          }
-          renderer.renderCurrentPage();
+          const shouldClear =
+            !prev || cur.themeMode !== prev.themeMode || cur.renderIdx !== prev.renderIdx;
+          scheduleRender(shouldClear);
 
           if (prev && (cur.center !== prev.center || cur.height !== prev.height)) {
             if (settleTimer) clearTimeout(settleTimer);
             settleTimer = setTimeout(() => {
               renderer.expireAllCaches();
-              renderer.renderCurrentPage();
+              scheduleRender(false);
             }, 150);
           }
         },
@@ -168,6 +185,7 @@ export const MobileCanvasView: React.FC<MobileCanvasViewProps> = observer(
 
       return () => {
         if (settleTimer) clearTimeout(settleTimer);
+        if (rafId !== null) cancelAnimationFrame(rafId);
         disposeReaction();
         resizeObserver.disconnect();
         renderer.dispose();

@@ -415,7 +415,7 @@ textarea {
 
 .pamet-sheet {
   width: 100%;
-  max-height: 75vh;
+  max-height: min(75dvh, calc(var(--mobile-vvh, 100dvh) - 16px));
   background: var(--color-bg-white, #252529);
   border-top-left-radius: var(--radius-sheet);
   border-top-right-radius: var(--radius-sheet);
@@ -427,7 +427,7 @@ textarea {
 }
 
 .pamet-sheet--tall {
-  max-height: 88vh;
+  max-height: min(88dvh, calc(var(--mobile-vvh, 100dvh) - 12px));
 }
 
 .pamet-sheet-handle {

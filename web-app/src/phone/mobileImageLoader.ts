@@ -46,13 +46,43 @@ export function measureImageBlob(blob: Blob): Promise<{ width: number; height: n
   });
 }
 
+const MAX_CACHED_OBJECT_URLS = 60;
+
 export class MobileImageLoader {
-  private readonly objectUrls = new Map<string, string>(); // `${projectId}:${path}` -> blob URL
+  private readonly objectUrls = new Map<string, string>(); // `${projectId}:${path}` -> blob URL (LRU order)
   private readonly inFlight = new Map<string, Promise<string | null>>();
   private rpc: PametRpcClient | null = null;
   private activeProjectId: string | null = null;
   private activePageVS: PageViewState | null = null;
   private disposed = false;
+
+  resetForBoot(): void {
+    this.disposed = false;
+  }
+
+  private rememberObjectUrl(key: string, url: string): void {
+    const existing = this.objectUrls.get(key);
+    if (existing && existing !== url) {
+      URL.revokeObjectURL(existing);
+    }
+    this.objectUrls.delete(key);
+    this.objectUrls.set(key, url);
+    while (this.objectUrls.size > MAX_CACHED_OBJECT_URLS) {
+      const oldestKey = this.objectUrls.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestUrl = this.objectUrls.get(oldestKey);
+      this.objectUrls.delete(oldestKey);
+      if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+    }
+  }
+
+  clearObjectUrls(exceptProjectId?: string | null): void {
+    for (const [key, url] of Array.from(this.objectUrls.entries())) {
+      if (exceptProjectId && key.startsWith(`${exceptProjectId}:`)) continue;
+      URL.revokeObjectURL(url);
+      this.objectUrls.delete(key);
+    }
+  }
 
   setRpc(rpc: PametRpcClient | null): void {
     this.rpc = rpc;
@@ -62,7 +92,17 @@ export class MobileImageLoader {
     }
   }
 
+  setProject(projectId: string | null): void {
+    if (this.activeProjectId && this.activeProjectId !== projectId) {
+      this.clearObjectUrls(projectId);
+    }
+    this.activeProjectId = projectId;
+  }
+
   setContext(projectId: string | null, pageVS: PageViewState | null): void {
+    if (this.activeProjectId && this.activeProjectId !== projectId) {
+      this.clearObjectUrls(projectId);
+    }
     this.activeProjectId = projectId;
     this.activePageVS = pageVS;
     if (projectId && pageVS) {
@@ -80,7 +120,12 @@ export class MobileImageLoader {
     if (!projectId || !filePath) return null;
     const key = `${projectId}:${filePath}`;
     const existing = this.objectUrls.get(key);
-    if (existing) return existing;
+    if (existing) {
+      // Refresh LRU position
+      this.objectUrls.delete(key);
+      this.objectUrls.set(key, existing);
+      return existing;
+    }
     void this.loadFile(projectId, filePath).then((url) => {
       if (url && !this.disposed && this.activeProjectId === projectId && this.activePageVS) {
         runInAction(() => {
@@ -109,7 +154,11 @@ export class MobileImageLoader {
   async loadFile(projectId: string, filePath: string): Promise<string | null> {
     const key = `${projectId}:${filePath}`;
     const cachedUrl = this.objectUrls.get(key);
-    if (cachedUrl) return cachedUrl;
+    if (cachedUrl) {
+      this.objectUrls.delete(key);
+      this.objectUrls.set(key, cachedUrl);
+      return cachedUrl;
+    }
 
     const pending = this.inFlight.get(key);
     if (pending) return pending;
@@ -119,19 +168,20 @@ export class MobileImageLoader {
       const cached = await offlineCache.loadFile(projectId, filePath);
       if (cached && !this.disposed) {
         const url = URL.createObjectURL(cached.blob);
-        this.objectUrls.set(key, url);
+        this.rememberObjectUrl(key, url);
         return url;
       }
 
       // 2. Fetch over WebRTC RPC if connected.
-      if (!this.rpc) return null;
+      if (!this.rpc || this.disposed) return null;
       try {
         const res = await this.rpc.getFile(projectId, filePath);
         if (this.disposed) return null;
         const blob = base64ToBlob(res.data_base64, res.mime_type);
         await offlineCache.saveFile(projectId, filePath, res.mime_type, blob);
+        if (this.disposed) return null;
         const url = URL.createObjectURL(blob);
-        this.objectUrls.set(key, url);
+        this.rememberObjectUrl(key, url);
         return url;
       } catch {
         return null;
@@ -159,27 +209,24 @@ export class MobileImageLoader {
       dataBase64,
     );
     const mimeType = file.type || "image/jpeg";
-    await offlineCache.saveFile(projectId, res.path, mimeType, file);
-    const key = `${projectId}:${res.path}`;
-    const oldUrl = this.objectUrls.get(key);
-    if (oldUrl) URL.revokeObjectURL(oldUrl);
-    const url = URL.createObjectURL(file);
-    this.objectUrls.set(key, url);
-    if (this.activeProjectId === projectId && this.activePageVS) {
-      runInAction(() => {
-        this.activePageVS?.fileUrlsByPath.set(res.path, url);
-        if (this.activePageVS) this.activePageVS.renderIdx++;
-      });
+    if (!this.disposed) {
+      await offlineCache.saveFile(projectId, res.path, mimeType, file);
+      const key = `${projectId}:${res.path}`;
+      const url = URL.createObjectURL(file);
+      this.rememberObjectUrl(key, url);
+      if (this.activeProjectId === projectId && this.activePageVS) {
+        runInAction(() => {
+          this.activePageVS?.fileUrlsByPath.set(res.path, url);
+          if (this.activePageVS) this.activePageVS.renderIdx++;
+        });
+      }
     }
     return { path: res.path, width, height, hash: res.hash };
   }
 
   dispose(): void {
     this.disposed = true;
-    for (const url of this.objectUrls.values()) {
-      URL.revokeObjectURL(url);
-    }
-    this.objectUrls.clear();
+    this.clearObjectUrls();
     this.inFlight.clear();
   }
 }

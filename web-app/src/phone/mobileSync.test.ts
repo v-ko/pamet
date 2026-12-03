@@ -1,10 +1,15 @@
 import { registerEntityClasses } from "@/app/entityRegistrationHack";
 import { CardNote } from "@/model/CardNote";
+import { ScriptNote } from "@/model/ScriptNote";
 import { Page } from "@/model/Page";
 import { dumpToDict, getSchemaVersion } from "sivkit/model/Entity";
 import { Point2D } from "sivkit/primitives/Point2D";
 import { Rectangle } from "sivkit/primitives/Rectangle";
-import { chunkedSyncTransport, type MinimalDataChannel } from "@/shared/chunkedChannel";
+import {
+  chunkedSyncTransport,
+  type MinimalDataChannel,
+} from "@/shared/chunkedChannel";
+import { chunkedDataChannelRpcTransport, PametRpcClient } from "@/shared/rpcClient";
 import { PhoneViewState } from "./phoneViewState";
 import { MobileSyncController } from "./mobileSync";
 import {
@@ -12,6 +17,7 @@ import {
   createArrowBetweenNotes,
   createTextNoteAt,
   deleteNote,
+  isSafeExternalUrl,
   updateNoteContentAndStyle,
 } from "./mobileActions";
 
@@ -158,11 +164,135 @@ describe("MobileSyncController & mobileActions", () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(state.currentPageVS?.noteViewStatesById.has("note-remote")).toBe(true);
 
-    // Deleting a note also cleans up attached arrows
+    // Deleting a note also cleans up attached arrows atomically (single undo restores both)
     deleteNote(sync, created!.id);
     expect(state.currentPageVS?.noteViewStatesById.has(created!.id)).toBe(false);
     expect(state.currentPageVS?.arrowViewStatesById.has(arrow!.id)).toBe(false);
+    expect(sync.undo()).toBe(true);
+    expect(state.currentPageVS?.noteViewStatesById.has(created!.id)).toBe(true);
+    expect(state.currentPageVS?.arrowViewStatesById.has(arrow!.id)).toBe(true);
+
+    // Moving or editing a ScriptNote preserves its subclass instead of turning it into CardNote
+    const scriptNote = new ScriptNote({
+      id: "note-script",
+      parent_id: homePage.id,
+      geometry: [100, 100, 180, 90],
+      content: { text: "Run build" },
+      style: { color_role: "onSurface", background_color_role: "surface" },
+      metadata: {},
+      created: now,
+      modified: now,
+    });
+    seq += 1;
+    serverTransport.send(
+      JSON.stringify({
+        type: "delta",
+        seq,
+        delta: { "c-script": [scriptNote.id, {}, dumpToDict(scriptNote)] },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(commitNoteGeometry(sync, scriptNote.id, new Rectangle([120, 130, 180, 90]))).toBe(true);
+    expect(sync.projectStore.findOne({ id: scriptNote.id })).toBeInstanceOf(ScriptNote);
+
+    // Remote delta moving a note to another page removes it from the active PageViewState
+    const otherPage = new Page({
+      id: "page-other",
+      parent_id: "",
+      path: "other.canvas.html",
+      created: now,
+      modified: now,
+    });
+    const movedRemote = dumpToDict(desktopNote);
+    movedRemote.parent_id = otherPage.id;
+    seq += 1;
+    serverTransport.send(
+      JSON.stringify({
+        type: "delta",
+        seq,
+        delta: {
+          "c-p2": [otherPage.id, {}, dumpToDict(otherPage)],
+          "c-move": [desktopNote.id, { parent_id: homePage.id }, { parent_id: otherPage.id }],
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(state.currentPageVS?.noteViewStatesById.has(desktopNote.id)).toBe(false);
+
+    // Reconnecting on the same page preserves the user's viewport center & height
+    state.currentPageVS!.viewportCenter = new Point2D([420, -180]);
+    state.currentPageVS!.viewportHeight = 45;
+    const [phoneRaw2, serverRaw2] = FakeDataChannel.pair();
+    const serverTransport2 = chunkedSyncTransport(serverRaw2 as unknown as RTCDataChannel);
+    sync.attachProjectChannel("proj-1", phoneRaw2 as unknown as RTCDataChannel);
+    serverTransport2.send(
+      JSON.stringify({
+        type: "full_state",
+        seq: seq + 5,
+        schema_version: getSchemaVersion(),
+        entities: [dumpToDict(homePage), dumpToDict(seedNote)],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(state.currentPageVS?.viewportCenter.x).toBe(420);
+    expect(state.currentPageVS?.viewportCenter.y).toBe(-180);
+    expect(state.currentPageVS?.viewportHeight).toBe(45);
 
     sync.dispose();
+  });
+
+  test("RPC client flushes queued calls on open, rejects on close, read-only guards non-live phases, and URL guard blocks javascript:", async () => {
+    const [phoneRaw, serverRaw] = FakeDataChannel.pair();
+    phoneRaw.readyState = "connecting";
+    serverRaw.readyState = "connecting";
+
+    let openedCalled = false;
+    let closedCalled = false;
+    const phoneTransport = chunkedDataChannelRpcTransport(phoneRaw as unknown as RTCDataChannel);
+    const serverTransport = chunkedSyncTransport(serverRaw as unknown as RTCDataChannel);
+    serverTransport.onMessage = (raw) => {
+      const req = JSON.parse(raw);
+      if (req.method === "ping") {
+        serverTransport.send(JSON.stringify({ id: req.id, ok: true, result: { pong: true } }));
+      }
+    };
+
+    const client = new PametRpcClient(phoneTransport, {
+      onOpen: () => {
+        openedCalled = true;
+      },
+      onClose: () => {
+        closedCalled = true;
+      },
+    });
+
+    // Queue call before channel opens -> must flush once open fires
+    const pingPromise = client.call<{ pong: boolean }>("ping");
+    phoneRaw.readyState = "open";
+    serverRaw.readyState = "open";
+    phoneRaw.emit("open");
+    await expect(pingPromise).resolves.toEqual({ pong: true });
+    expect(openedCalled).toBe(true);
+
+    // Pending call rejects immediately when channel closes
+    const hangPromise = client.call("neverReplies");
+    phoneRaw.close();
+    await expect(hangPromise).rejects.toThrow(/closed/i);
+    expect(closedCalled).toBe(true);
+
+    // Edits are only writable in "live" phase; syncing/error/idle/cached/offline are read-only
+    const state = new PhoneViewState();
+    for (const phase of ["idle", "cached", "syncing", "offline", "error"] as const) {
+      state.projectSyncPhase = phase;
+      expect(state.isReadOnlyCache).toBe(true);
+    }
+    state.projectSyncPhase = "live";
+    expect(state.isReadOnlyCache).toBe(false);
+
+    // External URL safety guard
+    expect(isSafeExternalUrl("https://example.com/note")).toBe(true);
+    expect(isSafeExternalUrl("mailto:test@example.com")).toBe(true);
+    expect(isSafeExternalUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeExternalUrl("data:text/html,<script>alert(1)</script>")).toBe(false);
   });
 });

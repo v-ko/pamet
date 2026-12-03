@@ -20,7 +20,6 @@ import {
 } from "sivkit/peers/xmppSignaling";
 import { loadIdentity } from "@/shared/identity";
 import {
-  CONFIG_SYNC_CHANNEL,
   createPametDataLink,
   type PametDataLink,
   projectChannelLabel,
@@ -73,6 +72,29 @@ export type PhoneSessionHandle = {
   reconnect: () => void;
 };
 
+function parsePairingOffer(raw: string): PairingOffer {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Pairing payload is not valid JSON");
+  }
+  const obj = parsed as Record<string, unknown>;
+  const service = typeof obj?.service === "string" ? obj.service.trim() : "";
+  const account = typeof obj?.account === "string" ? obj.account.trim() : "";
+  const password = typeof obj?.password === "string" ? obj.password : "";
+  const publicKey = typeof obj?.publicKey === "string" ? obj.publicKey.trim() : "";
+  const code = typeof obj?.code === "string" ? obj.code.trim() : "";
+  const name = typeof obj?.name === "string" && obj.name.trim() ? obj.name.trim() : "Pamet Desktop";
+  if (!/^wss?:\/\//i.test(service)) {
+    throw new Error("Pairing QR has an invalid XMPP WebSocket service URL");
+  }
+  if (!account || !password || !publicKey || !code) {
+    throw new Error("Pairing QR is missing required credentials");
+  }
+  return { service, account, password, publicKey, name, code };
+}
+
 export function startPhoneSession(
   pairingText: string,
   callbacks: PhoneSessionCallbacks,
@@ -82,20 +104,28 @@ export function startPhoneSession(
   let activeProjectId: string | null = null;
   let stopped = false;
 
-  connect(pairingText, callbacks).then(
-    (connected) => {
-      if (stopped) {
-        connected.stop();
-        return;
-      }
-      stopFn = connected.stop;
-      link = connected.link;
-      if (activeProjectId) {
-        link.openDataChannel(projectChannelLabel(activeProjectId));
-      }
-    },
-    (error) => callbacks.log(`session error: ${error}`),
-  );
+  const begin = () => {
+    connect(pairingText, callbacks).then(
+      (connected) => {
+        if (stopped) {
+          connected.stop();
+          return;
+        }
+        stopFn = connected.stop;
+        link = connected.link;
+        if (activeProjectId) {
+          link.openDataChannel(projectChannelLabel(activeProjectId));
+        }
+      },
+      (error) => {
+        callbacks.log(`session error: ${error}`);
+        callbacks.onSignalingStatus?.("offline");
+        callbacks.onLinkStatus?.("offline");
+      },
+    );
+  };
+
+  begin();
 
   return {
     stop: () => {
@@ -121,7 +151,11 @@ export function startPhoneSession(
       link?.openDataChannel(RPC_CHANNEL);
     },
     reconnect: () => {
-      if (stopped || !link) return;
+      if (stopped) return;
+      if (!link) {
+        begin();
+        return;
+      }
       link.start();
       if (activeProjectId) {
         link.openDataChannel(projectChannelLabel(activeProjectId));
@@ -136,12 +170,13 @@ async function connect(
 ): Promise<{ stop: () => void; link: PametDataLink }> {
   const { log, onDataChannel, onPaired, onSignalingStatus, onLinkStatus } = callbacks;
   const identity = await loadIdentity();
-  const offer = pairingText.trim() ? (JSON.parse(pairingText) as PairingOffer) : null;
-  if (offer) forgetPairing();
+  const offer = pairingText.trim() ? parsePairingOffer(pairingText) : null;
+  // Do NOT destroy an existing valid pairing before the new pairing succeeds.
+  let activePairing: Pairing | null = offer ? null : loadPairing();
 
   const account: Account | undefined = offer
     ? { service: offer.service, account: offer.account, password: offer.password }
-    : loadPairing()?.account;
+    : activePairing?.account;
   if (!account) {
     throw new Error("Scan the pairing QR code from Pamet Desktop");
   }
@@ -150,12 +185,13 @@ async function connect(
 
   const trust: TrustStore = {
     get: async (key) => {
-      const desktop = loadPairing()?.desktop;
+      const desktop = activePairing?.desktop;
       return desktop?.publicKey === key ? desktop : undefined;
     },
     save: async (desktop) => {
-      if (offer || loadPairing()?.desktop.publicKey === desktop.publicKey) {
+      if (offer || activePairing?.desktop.publicKey === desktop.publicKey) {
         const nextPairing: Pairing = { account, desktop };
+        activePairing = nextPairing;
         savePairing(nextPairing);
       }
     },
@@ -168,6 +204,7 @@ async function connect(
       return;
     }
     const nextPairing: Pairing = { account: account!, desktop };
+    activePairing = nextPairing;
     savePairing(nextPairing);
     log(`paired with ${desktop.name}`);
     onPaired?.(nextPairing);
@@ -175,7 +212,7 @@ async function connect(
   }
 
   function onDesktopOnline() {
-    if (loadPairing()) {
+    if (activePairing) {
       link.start();
       return;
     }
@@ -188,7 +225,7 @@ async function connect(
 
   const link = createPametDataLink({
     send: (signal: Signal) => {
-      const desktop = loadPairing()?.desktop;
+      const desktop = activePairing?.desktop;
       if (desktop) xmpp.send(desktop.publicKey, signal).catch(fail);
     },
     log,
@@ -199,7 +236,6 @@ async function connect(
     },
     onDataChannel: (channel) => {
       if (
-        channel.label === CONFIG_SYNC_CHANNEL ||
         channel.label === RPC_CHANNEL ||
         channel.label.startsWith("project:")
       ) {

@@ -2,7 +2,7 @@
  * Settings & connection status bottom sheet for Pamet Mobile.
  */
 
-import React from "react";
+import React, { useState } from "react";
 import { observer } from "mobx-react-lite";
 import { runInAction } from "mobx";
 import {
@@ -20,11 +20,13 @@ interface SettingsSheetProps {
 export const SettingsSheet: React.FC<SettingsSheetProps> = observer(
   ({ sync }) => {
     const state = sync.state;
+    const [confirmingUnpair, setConfirmingUnpair] = useState(false);
     if (state.activeSheet !== "settings") return null;
 
     const currentPref = pamet.appViewState.themePreference;
 
     const close = () => {
+      setConfirmingUnpair(false);
       runInAction(() => {
         state.activeSheet = "none";
       });
@@ -141,10 +143,17 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = observer(
               type="button"
               className="pamet-full-btn pamet-full-btn--danger"
               onClick={() => {
+                if (!confirmingUnpair) {
+                  setConfirmingUnpair(true);
+                  return;
+                }
+                setConfirmingUnpair(false);
                 sync.unpair();
               }}
             >
-              Unpair Desktop &amp; Clear Offline Cache
+              {confirmingUnpair
+                ? "Tap again to confirm unpairing & wiping cache"
+                : "Unpair Desktop & Clear Offline Cache"}
             </button>
           </div>
         </section>

@@ -62,7 +62,9 @@ describe("TouchCanvasController", () => {
           connectMode = false;
         },
         onDoubleTapEmpty: (pt) => doubleTapPoints.push(pt),
-        onCommitNoteGeometry: (id, rect) => committedGeoms.push({ id, rect }),
+        onCommitNoteGeometry: (id, rect) => {
+          committedGeoms.push({ id, rect });
+        },
       });
 
       // 1. Generous touch hit-slop hits note even 10px outside its projected border
@@ -146,10 +148,28 @@ describe("TouchCanvasController", () => {
       });
       expect(connectedTargets).toEqual(["n1"]);
 
-      // 9. Long-press on unselected note selects & enters drag mode
+      // 9. Long-press on unselected note selects & enters drag mode; 2nd finger cancels drag cleanly
+      let draggingState = false;
+      const ctrl2 = new TouchCanvasController({
+        getPageVS: () => pageVS,
+        getSelectedNoteId: () => selectedNoteId,
+        isConnectMode: () => false,
+        isReadOnly: () => false,
+        onSelectNote: (id) => {
+          selectedNoteId = id;
+        },
+        onOpenNoteEditor: () => {},
+        onConnectToNote: () => {},
+        onCancelConnectMode: () => {},
+        onDoubleTapEmpty: () => {},
+        onCommitNoteGeometry: () => true,
+        onDragStateChange: (d) => {
+          draggingState = d;
+        },
+      });
       connectMode = false;
       selectedNoteId = null;
-      ctrl.onPointerDown({
+      ctrl2.onPointerDown({
         pointerId: 15,
         x: noteScreenCenter.x,
         y: noteScreenCenter.y,
@@ -157,8 +177,21 @@ describe("TouchCanvasController", () => {
       });
       jest.advanceTimersByTime(LONG_PRESS_MS + 10);
       expect(selectedNoteId).toBe("n1");
-      expect(ctrl.currentMode).toBe("dragging-note");
-      ctrl.onPointerCancel(15);
+      expect(ctrl2.currentMode).toBe("dragging-note");
+      expect(draggingState).toBe(true);
+      // 2nd finger lands -> cancels drag (clears draggingState) and upgrades to pinch
+      ctrl2.onPointerDown({ pointerId: 16, x: 300, y: 400, timeStamp: 2200 });
+      expect(ctrl2.currentMode).toBe("pinching");
+      expect(draggingState).toBe(false);
+      // 3rd finger lands then 1st lifts -> pinch re-baselines without zoom jump
+      ctrl2.onPointerDown({ pointerId: 17, x: 100, y: 400, timeStamp: 2210 });
+      const heightBeforeLift = pageVS.viewportHeight;
+      ctrl2.onPointerUp({ pointerId: 15, x: noteScreenCenter.x, y: noteScreenCenter.y, timeStamp: 2220 });
+      ctrl2.onPointerMove({ pointerId: 16, x: 300, y: 400, timeStamp: 2230 });
+      expect(pageVS.viewportHeight).toBeCloseTo(heightBeforeLift, 3);
+      ctrl2.onPointerUp({ pointerId: 16, x: 300, y: 400, timeStamp: 2240 });
+      ctrl2.onPointerUp({ pointerId: 17, x: 100, y: 400, timeStamp: 2250 });
+      ctrl2.dispose();
       ctrl.dispose();
     } finally {
       jest.useRealTimers();

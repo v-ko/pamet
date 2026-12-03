@@ -23,8 +23,11 @@ import { Point2D } from "sivkit/primitives/Point2D";
 import { Rectangle } from "sivkit/primitives/Rectangle";
 import type { PageViewState } from "@/views/page/PageViewState";
 import type { NoteViewState } from "@/views/note/NoteViewState";
-import { MIN_NOTE_HEIGHT, MIN_NOTE_WIDTH } from "@/app/constants";
-import { clampViewportHeight } from "./mobileActions";
+import {
+  clampViewportHeight,
+  MIN_MOBILE_NOTE_HEIGHT,
+  MIN_MOBILE_NOTE_WIDTH,
+} from "./mobileActions";
 
 export const TOUCH_HIT_SLOP_PX = 14;
 export const DRAG_THRESHOLD_PX = 7;
@@ -51,7 +54,7 @@ export interface TouchCanvasCallbacks {
   onConnectToNote: (targetNoteId: string) => void;
   onCancelConnectMode: () => void;
   onDoubleTapEmpty: (realPos: Point2D) => void;
-  onCommitNoteGeometry: (noteId: string, rect: Rectangle) => void;
+  onCommitNoteGeometry: (noteId: string, rect: Rectangle) => boolean | void;
   onDragStateChange?: (dragging: boolean) => void;
   vibrate?: (ms: number) => void;
 }
@@ -172,15 +175,16 @@ export class TouchCanvasController {
 
     this.pointers.set(sample.pointerId, sample);
 
-    // Second finger landed -> seamlessly upgrade to 2-finger pinch + pan
-    if (this.pointers.size === 2) {
-      this.cancelActiveNotePreviewIfNeeded();
+    // Second (or additional) finger landed -> seamlessly upgrade / re-baseline pinch
+    if (this.pointers.size >= 2) {
+      if (this.mode === "dragging-note" || this.mode === "resizing-note") {
+        this.cancelActiveNotePreviewIfNeeded();
+        this.cb.onDragStateChange?.(false);
+      }
       this.clearLongPress();
       this.beginPinch(pageVS);
       return;
     }
-
-    if (this.pointers.size > 2) return;
 
     // Single finger down
     this.primaryId = sample.pointerId;
@@ -290,9 +294,11 @@ export class TouchCanvasController {
     const pageVS = this.cb.getPageVS();
     this.clearLongPress();
 
-    // Stepping down from 2-finger pinch to 1 remaining finger -> transition cleanly to pan
+    // Stepping down from multi-finger pinch -> re-baseline if >=2 remain, or transition to pan if 1 remains
     if (this.mode === "pinching") {
-      if (this.pointers.size === 1) {
+      if (this.pointers.size >= 2 && pageVS) {
+        this.beginPinch(pageVS);
+      } else if (this.pointers.size === 1) {
         const [remaining] = this.pointers.values();
         this.primaryId = remaining.pointerId;
         this.lastPanPos = new Point2D([remaining.x, remaining.y]);
@@ -357,7 +363,11 @@ export class TouchCanvasController {
       this.resetGesture();
       this.cb.onDragStateChange?.(false);
       if (noteId && startRect && finalRect && !rectsEqual(startRect, finalRect)) {
-        this.cb.onCommitNoteGeometry(noteId, finalRect);
+        const committed = this.cb.onCommitNoteGeometry(noteId, finalRect);
+        if (committed === false && pageVS) {
+          const nvs = pageVS.noteViewStatesById.get(noteId);
+          if (nvs) this.previewNoteRect(pageVS, nvs, startRect);
+        }
       }
       return;
     }
@@ -510,8 +520,8 @@ export class TouchCanvasController {
     const curReal = pageVS.viewport.unprojectPoint(curScreenPos);
     const dx = curReal.x - this.dragStartReal.x;
     const dy = curReal.y - this.dragStartReal.y;
-    const nextW = Math.max(MIN_NOTE_WIDTH, Math.round(this.noteStartRect.width + dx));
-    const nextH = Math.max(MIN_NOTE_HEIGHT, Math.round(this.noteStartRect.height + dy));
+    const nextW = Math.max(MIN_MOBILE_NOTE_WIDTH, Math.round(this.noteStartRect.width + dx));
+    const nextH = Math.max(MIN_MOBILE_NOTE_HEIGHT, Math.round(this.noteStartRect.height + dy));
     const nextRect = new Rectangle([
       this.noteStartRect.x,
       this.noteStartRect.y,

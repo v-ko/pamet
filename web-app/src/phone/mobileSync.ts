@@ -24,14 +24,12 @@ import { PageViewState } from "@/views/page/PageViewState";
 import { pamet } from "@/app/facade";
 import { chunkedSyncTransport } from "@/shared/chunkedChannel";
 import {
-  CONFIG_SYNC_CHANNEL,
   parseProjectChannelLabel,
   RPC_CHANNEL,
 } from "@/shared/linkChannels";
 import {
   chunkedDataChannelRpcTransport,
   PametRpcClient,
-  type TrackedProjectInfo,
 } from "@/shared/rpcClient";
 import { offlineCache } from "./offlineCache";
 import { MobileImageLoader } from "./mobileImageLoader";
@@ -49,12 +47,10 @@ const SNAPSHOT_DEBOUNCE_MS = 1200;
 export class MobileSyncController {
   readonly state: PhoneViewState;
   readonly projectStore: InMemoryStore;
-  readonly configStore: InMemoryStore;
   readonly imageLoader: MobileImageLoader;
 
   private session: PhoneSessionHandle | null = null;
   private rpcClient: PametRpcClient | null = null;
-  private configSync: WebSocketSyncedStore | null = null;
   private projectSync: WebSocketSyncedStore | null = null;
   private projectSyncId: string | null = null;
 
@@ -62,25 +58,37 @@ export class MobileSyncController {
   private redoStack: Delta[] = [];
   private isUndoRedoing = false;
   private isHydratingCache = false;
+  private isRollingBackPush = false;
+  private attachedGlobals = false;
+  private projectSwitchGen = 0;
 
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly projectStoreListener: (delta: Delta, origin?: Origin) => void;
+  private readonly fileUrlResolver: (path: string) => string | null;
 
   constructor(state: PhoneViewState) {
     this.state = state;
     this.projectStore = new InMemoryStore(PAMET_INMEMORY_STORE_CONFIG);
-    this.configStore = new InMemoryStore();
     this.imageLoader = new MobileImageLoader();
-
-    // Wire Pamet's global facade store + custom file resolver so DirectRenderer
-    // and existing views read directly from our synced mobile store.
-    pamet._currentProjectStore = this.projectStore;
-    pamet.customFileUrlResolver = (path) => this.imageLoader.resolveOrQueue(path);
 
     this.projectStoreListener = (delta, origin) =>
       this.onProjectStoreChanges(delta, origin);
-    this.projectStore.addOnChangesCallback(this.projectStoreListener);
+    this.fileUrlResolver = (path) => this.imageLoader.resolveOrQueue(path);
+  }
+
+  /**
+   * Wire Pamet's global facade store + custom file resolver + store listener.
+   * Safe to call repeatedly across React 18 StrictMode mount/unmount/remount cycles.
+   */
+  private ensureAttached(): void {
+    this.imageLoader.resetForBoot();
+    pamet._currentProjectStore = this.projectStore;
+    pamet.customFileUrlResolver = this.fileUrlResolver;
+    if (!this.attachedGlobals) {
+      this.projectStore.addOnChangesCallback(this.projectStoreListener);
+      this.attachedGlobals = true;
+    }
   }
 
   get rpc(): PametRpcClient | null {
@@ -104,11 +112,14 @@ export class MobileSyncController {
    * signaling if already paired.
    */
   async boot(): Promise<void> {
+    this.ensureAttached();
+    const gen = ++this.projectSwitchGen;
     const [cachedProjects, nav, savedPairing] = await Promise.all([
       offlineCache.loadProjects(),
       offlineCache.loadNavigationState(),
       Promise.resolve(loadPairing()),
     ]);
+    if (gen !== this.projectSwitchGen) return;
 
     runInAction(() => {
       this.state.pairing = savedPairing;
@@ -119,8 +130,9 @@ export class MobileSyncController {
     const initialProjectId =
       nav.lastProjectId ?? cachedProjects[0]?.id ?? null;
     if (initialProjectId) {
-      await this.hydrateProjectFromCache(initialProjectId);
+      await this.hydrateProjectFromCache(initialProjectId, gen);
     }
+    if (gen !== this.projectSwitchGen) return;
 
     if (savedPairing) {
       this.startSession("");
@@ -128,14 +140,22 @@ export class MobileSyncController {
   }
 
   pairWithText(pairingText: string): void {
+    this.ensureAttached();
     this.stopSession();
     this.startSession(pairingText);
   }
 
   unpair(): void {
+    this.projectSwitchGen++;
+    if (this.snapshotTimer) {
+      clearTimeout(this.snapshotTimer);
+      this.snapshotTimer = null;
+    }
     this.stopSession();
     forgetPairing();
     this.disposeProjectSync();
+    this.imageLoader.setContext(null, null);
+    this.imageLoader.clearObjectUrls();
     this.projectStore.clear();
     void offlineCache.clearAll();
     runInAction(() => {
@@ -145,12 +165,16 @@ export class MobileSyncController {
       this.state.activePageId = null;
       this.state.pages = [];
       this.state.currentPageVS = null;
+      this.state.selectedNoteId = null;
+      this.state.editingNoteId = null;
+      this.state.connectFromNoteId = null;
       this.state.projectSyncPhase = "idle";
       this.state.rpcReady = false;
     });
   }
 
   reconnect(): void {
+    this.ensureAttached();
     if (this.session) {
       this.session.reconnect();
     } else if (this.state.pairing) {
@@ -189,7 +213,6 @@ export class MobileSyncController {
   }
 
   private stopSession(): void {
-    this.disposeConfigSync();
     this.disposeProjectSync();
     this.disposeRpc();
     this.session?.stop();
@@ -205,45 +228,37 @@ export class MobileSyncController {
       return;
     }
 
-    if (label === CONFIG_SYNC_CHANNEL) {
-      this.attachConfigChannel(channel);
-      return;
-    }
-
     const projectId = parseProjectChannelLabel(label);
     if (projectId) {
       this.attachProjectChannel(projectId, channel);
+    } else {
+      channel.close();
     }
   }
 
   private attachRpcChannel(channel: RTCDataChannel): void {
     this.disposeRpc();
     const transport = chunkedDataChannelRpcTransport(channel);
-    const client = new PametRpcClient(transport);
+    let client: PametRpcClient;
+    client = new PametRpcClient(transport, {
+      onOpen: () => {
+        if (this.rpcClient !== client) return;
+        runInAction(() => {
+          this.state.rpcReady = true;
+        });
+        void this.refreshProjectsFromDesktop();
+      },
+      onClose: () => {
+        if (this.rpcClient !== client) return;
+        this.rpcClient = null;
+        this.imageLoader.setRpc(null);
+        runInAction(() => {
+          this.state.rpcReady = false;
+        });
+      },
+    });
     this.rpcClient = client;
     this.imageLoader.setRpc(client);
-
-    const onReady = () => {
-      if (this.rpcClient !== client) return;
-      runInAction(() => {
-        this.state.rpcReady = true;
-      });
-      void this.refreshProjectsFromDesktop();
-    };
-
-    if (transport.isOpen()) {
-      onReady();
-    } else {
-      transport.onOpen(onReady);
-    }
-    transport.onClose(() => {
-      if (this.rpcClient !== client) return;
-      this.rpcClient = null;
-      this.imageLoader.setRpc(null);
-      runInAction(() => {
-        this.state.rpcReady = false;
-      });
-    });
   }
 
   private disposeRpc(): void {
@@ -253,29 +268,6 @@ export class MobileSyncController {
     runInAction(() => {
       this.state.rpcReady = false;
     });
-  }
-
-  private attachConfigChannel(channel: RTCDataChannel): void {
-    this.disposeConfigSync();
-    const sync = new WebSocketSyncedStore({
-      role: "receiver",
-      transport: chunkedSyncTransport(channel),
-      onDisconnected: () => {
-        if (this.configSync === sync) {
-          runInAction(() => this.state.pushLog("config sync disconnected"));
-        }
-      },
-    });
-    sync.setStore(this.configStore);
-    this.configSync = sync;
-    sync.initialize().catch((err) => {
-      runInAction(() => this.state.pushLog(`config sync error: ${err}`));
-    });
-  }
-
-  private disposeConfigSync(): void {
-    this.configSync?.dispose();
-    this.configSync = null;
   }
 
   async refreshProjectsFromDesktop(): Promise<void> {
@@ -302,11 +294,15 @@ export class MobileSyncController {
   }
 
   async selectProject(projectId: string): Promise<void> {
+    this.ensureAttached();
     const switching = this.state.activeProjectId !== projectId;
+    const gen = switching ? ++this.projectSwitchGen : this.projectSwitchGen;
+
     if (switching) {
       this.disposeProjectSync();
       this.clearUndoHistory();
-      await this.hydrateProjectFromCache(projectId);
+      await this.hydrateProjectFromCache(projectId, gen);
+      if (gen !== this.projectSwitchGen) return;
       void offlineCache.saveNavigationState(
         projectId,
         this.state.lastPageByProject,
@@ -317,8 +313,17 @@ export class MobileSyncController {
       return;
     }
 
-    if (this.projectSync && this.projectSyncId === projectId) {
+    // Only skip opening if this project is ALREADY live or actively syncing cleanly.
+    if (
+      this.projectSync &&
+      this.projectSyncId === projectId &&
+      (this.state.projectSyncPhase === "live" || this.state.projectSyncPhase === "syncing")
+    ) {
       return;
+    }
+
+    if (this.projectSync && this.projectSyncId === projectId) {
+      this.disposeProjectSync();
     }
 
     runInAction(() => {
@@ -328,8 +333,15 @@ export class MobileSyncController {
 
     try {
       await this.rpcClient.openProject(projectId);
-      this.session.openProjectChannel(projectId);
+      if (gen !== this.projectSwitchGen || this.state.activeProjectId !== projectId) {
+        return;
+      }
+      this.session?.openProjectChannel(projectId);
     } catch (err) {
+      if (gen !== this.projectSwitchGen || this.state.activeProjectId !== projectId) {
+        return;
+      }
+      this.disposeProjectSync();
       runInAction(() => {
         this.state.projectSyncPhase = "error";
         this.state.projectSyncError = String(err);
@@ -337,24 +349,33 @@ export class MobileSyncController {
     }
   }
 
-  private async hydrateProjectFromCache(projectId: string): Promise<void> {
+  private async hydrateProjectFromCache(projectId: string, gen?: number): Promise<void> {
+    this.imageLoader.setProject(projectId);
     runInAction(() => {
       this.state.activeProjectId = projectId;
     });
     const snapshot = await offlineCache.loadProjectSnapshot(projectId);
-    if (this.state.activeProjectId !== projectId) return;
+    if (
+      this.state.activeProjectId !== projectId ||
+      (gen !== undefined && gen !== this.projectSwitchGen)
+    ) {
+      return;
+    }
 
     if (snapshot && snapshot.entities.length > 0) {
+      const loadedEntities = [];
+      for (const raw of snapshot.entities) {
+        try {
+          loadedEntities.push(loadFromDict(raw as any));
+        } catch {
+          // Skip unknown/corrupted cached entities gracefully.
+        }
+      }
       this.isHydratingCache = true;
       try {
         this.projectStore.clear();
-        for (const raw of snapshot.entities) {
-          try {
-            const entity = loadFromDict(raw as any);
-            this.projectStore.insertOne(entity);
-          } catch {
-            // Skip unknown/corrupted cached entities gracefully.
-          }
+        if (loadedEntities.length > 0) {
+          this.projectStore.loadData(loadedEntities);
         }
       } finally {
         this.isHydratingCache = false;
@@ -365,7 +386,7 @@ export class MobileSyncController {
           this.state.projectSyncPhase = "cached";
         }
       });
-      this.rebuildPagesAndOpenActive();
+      this.rebuildPagesAndOpenActive({ preserveViewport: false });
     } else {
       this.projectStore.clear();
       runInAction(() => {
@@ -381,7 +402,9 @@ export class MobileSyncController {
    * Exposed as a method so unit tests can attach a synthetic data channel too.
    */
   attachProjectChannel(projectId: string, channel: RTCDataChannel): void {
+    this.ensureAttached();
     if (this.state.activeProjectId && this.state.activeProjectId !== projectId) {
+      channel.close();
       return;
     }
     this.disposeProjectSync();
@@ -392,6 +415,7 @@ export class MobileSyncController {
       transport: chunkedSyncTransport(channel),
       onDisconnected: () => {
         if (this.projectSync !== sync) return;
+        this.disposeProjectSync();
         runInAction(() => {
           this.state.projectSyncPhase = "offline";
           this.state.pushLog(`project ${projectId} sync disconnected`);
@@ -412,11 +436,12 @@ export class MobileSyncController {
           this.state.lastSyncedAt = Date.now();
           this.state.pushLog(`project ${projectId} synced live`);
         });
-        this.rebuildPagesAndOpenActive();
+        this.rebuildPagesAndOpenActive({ preserveViewport: true });
         this.scheduleSnapshotSave();
       },
       (err) => {
         if (this.projectSync !== sync) return;
+        this.disposeProjectSync();
         runInAction(() => {
           this.state.projectSyncPhase = "error";
           this.state.projectSyncError = String(err);
@@ -436,7 +461,7 @@ export class MobileSyncController {
   // Store -> Mobile ViewState live projection
   // -------------------------------------------------------------------------
 
-  private rebuildPagesAndOpenActive(): void {
+  private rebuildPagesAndOpenActive(options?: { preserveViewport?: boolean }): void {
     const pages = Array.from(this.projectStore.find({ type: Page })) as Page[];
     pages.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -456,7 +481,10 @@ export class MobileSyncController {
     });
 
     if (targetPage) {
-      this.openPage(targetPage.id);
+      this.openPage(targetPage.id, {
+        force: true,
+        preserveViewport: options?.preserveViewport ?? true,
+      });
     } else {
       runInAction(() => {
         this.state.activePageId = null;
@@ -466,9 +494,22 @@ export class MobileSyncController {
     }
   }
 
-  openPage(pageId: string): void {
+  openPage(
+    pageId: string,
+    options?: { force?: boolean; preserveViewport?: boolean },
+  ): void {
+    const prevPageVS = this.state.currentPageVS;
+    const samePage = prevPageVS?.page().id === pageId;
+    if (samePage && !options?.force) {
+      return;
+    }
+
     const page = this.projectStore.findOne({ id: pageId, type: Page }) as Page | undefined;
     if (!page) return;
+
+    // Ensure imageLoader points at the right project BEFORE PageViewState constructs
+    // NoteViewStates and invokes pamet.customFileUrlResolver.
+    this.imageLoader.setProject(this.state.activeProjectId);
 
     const notes = Array.from(
       this.projectStore.find({ parentId: page.id, type: Note }),
@@ -478,12 +519,39 @@ export class MobileSyncController {
     ) as Arrow[];
 
     const pageVS = new PageViewState(page, notes, arrows);
+
+    // Preserve camera & selection across reconnects / cached->live upgrades on the same page
+    const shouldPreserve =
+      Boolean(options?.preserveViewport && samePage && prevPageVS) &&
+      (prevPageVS!.noteViewStatesById.size > 0 || notes.length === 0);
+
+    const prevSelectedId = shouldPreserve ? this.state.selectedNoteId : null;
+    if (shouldPreserve && prevPageVS) {
+      runInAction(() => {
+        pageVS.viewportCenter = prevPageVS.viewportCenter;
+        pageVS.viewportHeight = prevPageVS.viewportHeight;
+        pageVS.viewportGeometry = [...prevPageVS.viewportGeometry] as [
+          number,
+          number,
+          number,
+          number,
+        ];
+        if (prevSelectedId) {
+          const nvs = pageVS.noteViewStatesById.get(prevSelectedId);
+          if (nvs) pageVS.selectedElementsVS.add(nvs);
+        }
+      });
+    }
+
     this.imageLoader.setContext(this.state.activeProjectId, pageVS);
 
     runInAction(() => {
       this.state.activePageId = page.id;
       this.state.currentPageVS = pageVS;
-      this.state.selectedNoteId = null;
+      this.state.selectedNoteId =
+        prevSelectedId && pageVS.noteViewStatesById.has(prevSelectedId)
+          ? prevSelectedId
+          : null;
       this.state.connectFromNoteId = null;
       if (this.state.activeProjectId) {
         this.state.lastPageByProject = {
@@ -504,7 +572,9 @@ export class MobileSyncController {
   private onProjectStoreChanges(delta: Delta, origin?: Origin): void {
     const sync = this.projectSync;
     const isRemote = Boolean(sync && origin === sync.origin);
-    const isRollback = Boolean(sync && origin === sync.rollbackOrigin);
+    const isRollback = Boolean(
+      this.isRollingBackPush || (sync && origin === sync.rollbackOrigin),
+    );
     const isLocalEdit = !isRemote && !isRollback && !this.isHydratingCache;
 
     // Forward local edits (including undo/redo) to the desktop WSSS authority
@@ -513,7 +583,22 @@ export class MobileSyncController {
         runInAction(() => {
           this.state.pushLog(`pushDelta failed: ${err}`);
         });
-        this.showToast("Failed to sync change to desktop");
+        // Roll back the unpushed local edit so local state never silently diverges.
+        if (this.projectSync === sync && !delta.isEmpty()) {
+          this.isRollingBackPush = true;
+          try {
+            this.projectStore.applyDelta(delta.reversed());
+            if (this.undoStack[this.undoStack.length - 1] === delta) {
+              this.undoStack.pop();
+              this.syncUndoFlags();
+            }
+          } catch {
+            // If rollback fails because of subsequent edits, resync cleanly.
+          } finally {
+            this.isRollingBackPush = false;
+          }
+        }
+        this.showToast("Failed to sync change to desktop — reverted");
       });
     }
 
@@ -561,15 +646,37 @@ export class MobileSyncController {
         } else if (change.isUpdate()) {
           const existingVS = currentPageVS.viewStateForElementId(change.entityId);
           if (existingVS) {
-            existingVS.updateFromChange(change);
-            if (entity instanceof Note && entity.content.image?.path) {
-              this.imageLoader.resolveOrQueue(entity.content.image.path);
+            // Handle remote move of a note/arrow OFF the currently open page
+            if (
+              (entity instanceof Note || entity instanceof Arrow) &&
+              entity.parentId !== activePageId
+            ) {
+              currentPageVS.selectedElementsVS.delete(existingVS);
+              currentPageVS.noteViewStatesById.delete(change.entityId);
+              currentPageVS.arrowViewStatesById.delete(change.entityId);
+              if (this.state.selectedNoteId === change.entityId) {
+                this.state.selectedNoteId = null;
+              }
+              if (this.state.editingNoteId === change.entityId) {
+                this.state.editingNoteId = null;
+                if (this.state.activeSheet === "note-edit") {
+                  this.state.activeSheet = "none";
+                }
+              }
+            } else {
+              existingVS.updateFromChange(change);
+              if (entity instanceof Note && entity.content.image?.path) {
+                this.imageLoader.resolveOrQueue(entity.content.image.path);
+              }
             }
           } else if (
             (entity instanceof Note || entity instanceof Arrow) &&
             entity.parentId === activePageId
           ) {
             currentPageVS.addViewStateForElement(entity);
+            if (entity instanceof Note && entity.content.image?.path) {
+              this.imageLoader.resolveOrQueue(entity.content.image.path);
+            }
           }
         } else if (change.isDelete()) {
           const existingVS = currentPageVS.viewStateForElementId(change.entityId);
@@ -579,6 +686,12 @@ export class MobileSyncController {
             currentPageVS.arrowViewStatesById.delete(change.entityId);
             if (this.state.selectedNoteId === change.entityId) {
               this.state.selectedNoteId = null;
+            }
+            if (this.state.editingNoteId === change.entityId) {
+              this.state.editingNoteId = null;
+              if (this.state.activeSheet === "note-edit") {
+                this.state.activeSheet = "none";
+              }
             }
           }
         }
@@ -650,40 +763,73 @@ export class MobileSyncController {
   }
 
   undo(): boolean {
-    const delta = this.undoStack.pop();
+    if (this.state.isReadOnlyCache) {
+      this.showToast("Connect to desktop (live sync) to undo");
+      return false;
+    }
+    const delta = this.undoStack[this.undoStack.length - 1];
     if (!delta) return false;
     this.isUndoRedoing = true;
     try {
       this.projectStore.applyDelta(delta.reversed());
+      this.undoStack.pop();
       this.redoStack.push(delta);
+      return true;
+    } catch {
+      // Entity was likely modified or deleted remotely; drop stale entry safely.
+      this.undoStack.pop();
+      this.showToast("Cannot undo — item changed on desktop");
+      return false;
     } finally {
       this.isUndoRedoing = false;
       this.syncUndoFlags();
     }
-    return true;
   }
 
   redo(): boolean {
-    const delta = this.redoStack.pop();
+    if (this.state.isReadOnlyCache) {
+      this.showToast("Connect to desktop (live sync) to redo");
+      return false;
+    }
+    const delta = this.redoStack[this.redoStack.length - 1];
     if (!delta) return false;
     this.isUndoRedoing = true;
     try {
       this.projectStore.applyDelta(delta);
+      this.redoStack.pop();
       this.undoStack.push(delta);
+      return true;
+    } catch {
+      this.redoStack.pop();
+      this.showToast("Cannot redo — item changed on desktop");
+      return false;
     } finally {
       this.isUndoRedoing = false;
       this.syncUndoFlags();
     }
-    return true;
   }
 
   dispose(): void {
-    if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
-    if (this.toastTimer) clearTimeout(this.toastTimer);
-    this.projectStore.removeOnChangesCallback(this.projectStoreListener);
+    this.projectSwitchGen++;
+    if (this.snapshotTimer) {
+      clearTimeout(this.snapshotTimer);
+      this.snapshotTimer = null;
+    }
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    if (this.attachedGlobals) {
+      this.projectStore.removeOnChangesCallback(this.projectStoreListener);
+      this.attachedGlobals = false;
+    }
     this.stopSession();
     this.imageLoader.dispose();
-    pamet.customFileUrlResolver = null;
-    pamet._currentProjectStore = null;
+    if (pamet.customFileUrlResolver === this.fileUrlResolver) {
+      pamet.customFileUrlResolver = null;
+    }
+    if (pamet._currentProjectStore === this.projectStore) {
+      pamet._currentProjectStore = null;
+    }
   }
 }

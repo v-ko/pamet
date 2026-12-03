@@ -55,7 +55,7 @@ export function createPametDataLink(options: PametDataLinkOptions): PametDataLin
 
   async function start() {
     if (link.connected) return;
-    await link.call([], [CONFIG_SYNC_CHANNEL, RPC_CHANNEL]);
+    await link.call([], [RPC_CHANNEL]);
   }
 
   return {

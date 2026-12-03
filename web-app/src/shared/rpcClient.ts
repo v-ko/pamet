@@ -78,6 +78,11 @@ type PendingCall = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+export interface PametRpcClientOptions {
+  onOpen?: () => void;
+  onClose?: () => void;
+}
+
 export class PametRpcClient {
   private readonly transport: RpcTransport;
   private readonly pending = new Map<string, PendingCall>();
@@ -85,8 +90,13 @@ export class PametRpcClient {
   private nextId = 0;
   private closed = false;
 
-  constructor(transport: RpcTransport, onClosed?: () => void) {
+  constructor(
+    transport: RpcTransport,
+    options?: PametRpcClientOptions | (() => void),
+  ) {
     this.transport = transport;
+    const onOpen = typeof options === "function" ? undefined : options?.onOpen;
+    const onClosed = typeof options === "function" ? options : options?.onClose;
     transport.onOpen(() => {
       if (this.closed) return;
       const toSend = this.queued.splice(0, this.queued.length);
@@ -101,6 +111,7 @@ export class PametRpcClient {
           return;
         }
       }
+      onOpen?.();
     });
     transport.onMessage((raw) => this.handleMessage(raw));
     transport.onClose(() => {
@@ -110,6 +121,11 @@ export class PametRpcClient {
       this.rejectAll(new RpcError("disconnected", "RPC channel closed"));
       onClosed?.();
     });
+    if (transport.isOpen()) {
+      queueMicrotask(() => {
+        if (!this.closed) onOpen?.();
+      });
+    }
   }
 
   get isOpen(): boolean {
