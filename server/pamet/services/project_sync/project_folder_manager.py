@@ -317,6 +317,61 @@ class ProjectFolderManager:
 
     # -- Saving edits (user edits → filesystem) --------------------------------
 
+    async def _write_applied_delta(self, applied: Delta) -> None:
+        """Write an already-applied delta's affected pages to disk.
+
+        Must be called while holding ``self.mutation_lock``. Updates
+        ``disk_index``, ``state["errors"]``, ``backup_service``, and
+        ``unknown_fields``. Raises ``FileSaveError`` on the first write failure.
+        """
+        deletes, writes = self._serialize_changes(applied)
+        delete_owners = {
+            rel: entry.ids[0]
+            for rel, entry in self.disk_index.items()
+            if entry.role == "owner" and entry.ids
+        }
+        deleted, written = await write_changes(
+            self.repo_root, deletes, [change for change, _ in writes]
+        )
+        results: list[tuple[ApplyResult, tuple[str, ...]]]
+        results = [(result, ()) for result in deleted]
+        results += [(result, ids) for result, (_, ids) in zip(written, writes)]
+        self._update_disk_index(results)
+        for result, ids in results:
+            page_id = ids[0] if ids else delete_owners.get(result.change.rel)
+            if page_id is None:
+                continue
+            if result.error is None:
+                self.state["errors"].pop(page_id, None)
+            else:
+                self.state["errors"][page_id] = {
+                    "id": page_id,
+                    "path": target(result.change),
+                    "message": str(result.error),
+                }
+        succeeded_page_ids = {
+            ids[0]
+            for result, (_, ids) in zip(written, writes)
+            if result.error is None and ids
+        }
+        if succeeded_page_ids:
+            self.backup_service.mark_pages_changed(succeeded_page_ids)
+        log.info("Saved %d pages, deleted %d", len(writes), len(deletes))
+        error = next((r.error for r, _ in results if r.error), None)
+        if error is not None:
+            raise FileSaveError(error) from error
+        # Removing an unsaved page resolves its error without deleting a foreign file.
+        for change in applied.changes():
+            if change.is_delete():
+                self.unknown_fields.drop(change.entity_id)
+                if change.reverse_component.get("type_name") == "Page":
+                    if change.entity_id not in delete_owners.values():
+                        self.state["errors"].pop(change.entity_id, None)
+        if any(change.is_delete() for change in applied.changes()):
+            dup_paths = self._reconciler.duplicate_paths()
+            if dup_paths:
+                self.fs_watcher.invalidate(dup_paths)
+
     async def save(self, delta_data: dict[str, Any]) -> Delta:
         """Check, apply and write a wire-format delta, one save at a time.
 
@@ -333,57 +388,7 @@ class ProjectFolderManager:
                 self._assert_valid_page_paths(delta)
                 applied = self.store.apply_delta(delta)
                 try:
-                    deletes, writes = self._serialize_changes(applied)
-                    delete_owners = {
-                        rel: entry.ids[0]
-                        for rel, entry in self.disk_index.items()
-                        if entry.role == "owner" and entry.ids
-                    }
-                    deleted, written = await write_changes(
-                        self.repo_root, deletes, [change for change, _ in writes]
-                    )
-                    results: list[tuple[ApplyResult, tuple[str, ...]]]
-                    results = [(result, ()) for result in deleted]
-                    results += [
-                        (result, ids) for result, (_, ids) in zip(written, writes)
-                    ]
-                    self._update_disk_index(results)
-                    for result, ids in results:
-                        page_id = (
-                            ids[0] if ids else delete_owners.get(result.change.rel)
-                        )
-                        if page_id is None:
-                            continue
-                        if result.error is None:
-                            self.state["errors"].pop(page_id, None)
-                        else:
-                            self.state["errors"][page_id] = {
-                                "id": page_id,
-                                "path": target(result.change),
-                                "message": str(result.error),
-                            }
-                    succeeded_page_ids = {
-                        ids[0]
-                        for result, (_, ids) in zip(written, writes)
-                        if result.error is None and ids
-                    }
-                    if succeeded_page_ids:
-                        self.backup_service.mark_pages_changed(succeeded_page_ids)
-                    log.info("Saved %d pages, deleted %d", len(writes), len(deletes))
-                    error = next((r.error for r, _ in results if r.error), None)
-                    if error is not None:
-                        raise FileSaveError(error) from error
-                    # Removing an unsaved page resolves its error without deleting a foreign file.
-                    for change in applied.changes():
-                        if change.is_delete():
-                            self.unknown_fields.drop(change.entity_id)
-                            if change.reverse_component.get("type_name") == "Page":
-                                if change.entity_id not in delete_owners.values():
-                                    self.state["errors"].pop(change.entity_id, None)
-                    if any(change.is_delete() for change in applied.changes()):
-                        dup_paths = self._reconciler.duplicate_paths()
-                        if dup_paths:
-                            self.fs_watcher.invalidate(dup_paths)
+                    await self._write_applied_delta(applied)
                     return applied
                 except BaseException:
                     self.store.apply_delta(applied.reversed())
@@ -391,6 +396,60 @@ class ProjectFolderManager:
             finally:
                 self.state["saving"] = False
                 self.notify_state_changed()
+
+    async def persist_applied_delta(self, applied: Delta) -> None:
+        """Persist a delta already applied to ``self.store`` (e.g. from WSSS).
+
+        Validates affected page paths, writes `.canvas` files, and emits the
+        delta to desktop SSE subscribers. Rolls back the in-memory store on
+        validation or disk failure so remote WSSS clients stay consistent.
+        """
+        if applied.is_empty():
+            return
+        async with self.mutation_lock:
+            self.state["saving"] = True
+            self.notify_state_changed()
+            try:
+                self._assert_valid_post_apply_page_paths(applied)
+                await self._write_applied_delta(applied)
+            except BaseException:
+                log.exception(
+                    "Failed to persist WSSS delta for project %s; rolling back",
+                    self.project_id,
+                )
+                try:
+                    self.store.apply_delta(applied.reversed())
+                except Exception:
+                    log.exception(
+                        "Failed to roll back WSSS delta for project %s",
+                        self.project_id,
+                    )
+                return
+            finally:
+                self.state["saving"] = False
+                self.notify_state_changed()
+        self._emit_delta(applied)
+
+    def _assert_valid_post_apply_page_paths(self, applied: Delta) -> None:
+        """Validate page paths touched by an already-applied delta."""
+        touched_page_ids: set[str] = set()
+        for change in applied.changes():
+            if change.is_delete():
+                continue
+            entity = self.store.find_one(id=change.entity_id)
+            if isinstance(entity, Page):
+                if change.is_create() or "path" in change.forward_component:
+                    touched_page_ids.add(entity.id)
+        if not touched_page_ids:
+            return
+        pages = list(cast(Iterator[Page], self.store.find(type=Page)))
+        path_counts = Counter(canonical_key(page.path) for page in pages)
+        for page in pages:
+            if page.id not in touched_page_ids:
+                continue
+            check_page_path(page.path, self._exclude_patterns)
+            if path_counts[canonical_key(page.path)] > 1:
+                raise SaveRejected(f"Two pages would share the path {page.path!r}")
 
     def notify_state_changed(self) -> None:
         if self._on_state_changed is not None:

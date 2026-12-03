@@ -27,6 +27,7 @@ import { ProjectPropertiesDialog } from "@/views/dialogs/ProjectPropertiesDialog
 import { ProjectsDialog } from "@/views/dialogs/ProjectsDialog";
 import { CreateProjectDialog } from "@/views/dialogs/CreateProjectDialog";
 import { DebugDialog } from "@/views/dialogs/DebugDialog";
+import { PhoneLinkDialog } from "@/views/dialogs/PhoneLinkDialog";
 
 
 import { AppViewState, ProjectError, PageError, AppDialogMode } from "@/views/AppViewState";
@@ -51,6 +52,7 @@ const VerticalSeparator = () => <div className="vertical-separator" />;
 const WebApp = observer(({ state }: { state: AppViewState }) => {
   let errorMessages: string[] = []
   const [debugInfoModalOpen, setDebugInfoModalOpen] = useState(false);
+  const [phoneLinkModalOpen, setPhoneLinkModalOpen] = useState(false);
   const [showLoadingDialog, setShowLoadingDialog] = useState(false);
   const [mainMenuPos, setMainMenuPos] = useState<{ x: number, y: number } | null>(null);
   const [notificationsAnchor, setNotificationsAnchor] = useState<{ right: number, top: number } | null>(null);
@@ -178,6 +180,10 @@ const WebApp = observer(({ state }: { state: AppViewState }) => {
       submenu: [
         { label: 'Open Projects…', onClick: () => appActions.openProjectsDialog(state) },
         { label: 'Project Properties…', onClick: () => appActions.openProjectPropertiesDialog(state) },
+        ...(pamet.context.desktopMode ? [
+          { type: 'separator' as const, label: '' },
+          { label: 'Phone Link…', onClick: () => setPhoneLinkModalOpen(true) },
+        ] : []),
         { type: 'separator', label: '' },
         { label: 'Create New Project…', onClick: () => appActions.openCreateProjectDialog(state) },
       ]
@@ -497,6 +503,10 @@ const WebApp = observer(({ state }: { state: AppViewState }) => {
         isOpen={debugInfoModalOpen}
         onClose={() => setDebugInfoModalOpen(false)}
       />
+
+      {phoneLinkModalOpen && (
+        <PhoneLinkDialog onClose={() => setPhoneLinkModalOpen(false)} />
+      )}
 
       {showLoadingDialog && state.loadingDialogState && (
         <MediaProcessingDialog state={state.loadingDialogState} />

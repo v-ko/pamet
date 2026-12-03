@@ -233,6 +233,7 @@ def main(
     from pamet.actions.app import open_tab
     from pamet.desktop_app.app import DesktopApp
     from pamet.desktop_app.init_config import setup_fonts_and_icons
+    from pamet.desktop_app.phone_background_page import PhoneBackgroundPage
     from pamet.services.rest_api.desktop_server import DesktopServer
     from pamet.views.app_window.qml_backend import QmlAppBackend
     from pamet.views.app_window.view_state import AppWindowViewState
@@ -273,8 +274,12 @@ def main(
     sivkit.set_main_loop(QtMainLoop(app))
     setup_fonts_and_icons()
 
+    phone_page: PhoneBackgroundPage | None = None
+
     async def shutdown(exit_code: int = 0) -> None:
         try:
+            if phone_page is not None:
+                phone_page.close()
             await local_server.stop()
         except Exception:
             log.exception("Server shutdown failed")
@@ -326,8 +331,17 @@ def main(
     )
 
     async def startup() -> None:
+        nonlocal phone_page
         try:
             await local_server.start()
+            phone_page = PhoneBackgroundPage(
+                phone_service=local_server.phone_service,
+                api_base_url=desktop_api_base_url,
+                api_token=local_server.desktop_access_token,
+                parent=app,
+            )
+            if local_server.phone_service.should_autostart():
+                local_server.phone_service.set_listening(True, persist_enabled=False)
             engine.load(qml_path)
             if not engine.rootObjects():
                 raise RuntimeError("Failed to load QML")

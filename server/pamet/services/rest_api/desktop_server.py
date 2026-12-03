@@ -16,13 +16,16 @@ from uvicorn import Config, Server
 from uvicorn.server import HANDLED_SIGNALS
 
 import pamet
+from pamet.desktop_app.config import phone_link_static_build_path
 from pamet.services.desktop_storage_service import DesktopStorageService
+from pamet.services.phone_service import PhoneService
 from pamet.services.rest_api.desktop_access_token import DESKTOP_ACCESS_TOKEN
 from pamet.services.rest_api.instance_check import (
     remove_lock_file,
     write_port_to_lock_file,
 )
 from pamet.services.rest_api.routes.desktop import desktop_router
+from pamet.services.rest_api.routes.phone import phone_router
 
 log = logging.getLogger(__name__)
 
@@ -106,10 +109,21 @@ class DesktopServer:
 
         self.app.state.web_app_static_build_path = self.web_app_static_build_path
         self.app.state.desktop_access_token = self.desktop_access_token
+        self.phone_service = PhoneService(self.config_dir)
+        self.app.state.phone_service = self.phone_service
 
         # API routes are registered first so they win over the SPA static
         # mount below (which acts as a catch-all serving index.html).
         self.app.include_router(desktop_router)
+        self.app.include_router(phone_router)
+
+        phone_link_dist = phone_link_static_build_path()
+        if phone_link_dist is not None:
+            self.app.mount(
+                "/phone-link",
+                StaticFiles(directory=phone_link_dist, html=True),
+                name="phone_link_static",
+            )
 
         if self.web_app_static_build_path:
             build_path = self.web_app_static_build_path

@@ -7,13 +7,15 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
 from sivkit.storage.origin import Origin
 from sivkit.storage.starlette_sync import StarletteSyncEndpoint
 
-from pamet.model.config import ProjectProperties
+from pamet.model.config import ProjectProperties, UserSettings
 from pamet.model.page import Page
 from pamet.model.service_state import (
     DesktopStorageState,
@@ -47,6 +49,8 @@ class _Project:
     unload_task: asyncio.Task | None = None
     pfm: ProjectFolderManager | None = None
     history: FullChangeHistoryService | None = None
+    sync_endpoint: StarletteSyncEndpoint | None = None
+    store_sync_callback: Callable[[Delta, Origin | None], None] | None = None
     backup_error: str | None = None
     close_callbacks: set[Callable[[], None]] = field(default_factory=set)
     pending_operations: set[asyncio.Task] = field(default_factory=set)
@@ -281,6 +285,23 @@ class DesktopStorageService:
             project.history = FullChangeHistoryService(
                 project.root / ".pamet" / "change-history.db"
             )
+            project.sync_endpoint = StarletteSyncEndpoint(
+                project.pfm.store, role="authority"
+            )
+
+            def _on_wsss_changes(delta: Delta, origin: Origin | None = None) -> None:
+                endpoint = project.sync_endpoint
+                if endpoint is None or not endpoint.owns_origin(origin):
+                    return
+                if self.closing or project.state != "open" or project.pfm is None:
+                    return
+                task = asyncio.create_task(project.pfm.persist_applied_delta(delta))
+                project.pending_operations.add(task)
+                task.add_done_callback(project.pending_operations.discard)
+                task.add_done_callback(_observe_task)
+
+            project.store_sync_callback = _on_wsss_changes
+            project.pfm.store.add_on_changes_callback(_on_wsss_changes)
             self._load_project_config(project_id, project.pfm)
             project.state = "open"
             project.pfm.fs_watcher.start_watching()
@@ -359,6 +380,10 @@ class DesktopStorageService:
             await asyncio.wait(list(project.pending_operations))
         await self._config_file_manager.release_project(project_id)
         pfm, history = project.pfm, project.history
+        if pfm is not None and project.store_sync_callback is not None:
+            pfm.store.remove_on_changes_callback(project.store_sync_callback)
+        project.store_sync_callback = None
+        project.sync_endpoint = None
         if pfm is not None:
             try:
                 await pfm.stop()
@@ -403,6 +428,107 @@ class DesktopStorageService:
         pfm = self._require_open_project(project_id).pfm
         assert pfm is not None
         return pfm
+
+    def project_sync_endpoint(self, project_id: str) -> StarletteSyncEndpoint:
+        endpoint = self._require_open_project(project_id).sync_endpoint
+        assert endpoint is not None
+        return endpoint
+
+    def tracked_projects(self) -> list[dict[str, Any]]:
+        """Return tracked projects from UserSettings enriched with loaded state."""
+        settings = self._config_store.find_one(id="user-settings")
+        refs = (
+            list(settings.projects or []) if isinstance(settings, UserSettings) else []
+        )
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for ref in refs:
+            if not isinstance(ref, dict):
+                continue
+            pid = ref.get("id")
+            if not isinstance(pid, str) or not pid or pid in seen:
+                continue
+            seen.add(pid)
+            loaded = pid in self._projects and self._projects[pid].state == "open"
+            props = self._config_store.find_one(
+                id=ProjectProperties.id_for_project(pid)
+            )
+            title = (
+                props.title
+                if isinstance(props, ProjectProperties) and props.title
+                else ref.get("title") or pid
+            )
+            home_page_id = (
+                props.home_page_id if isinstance(props, ProjectProperties) else None
+            )
+            result.append(
+                {
+                    "id": pid,
+                    "title": title,
+                    "uri": ref.get("uri", ""),
+                    "loaded": loaded,
+                    "home_page_id": home_page_id,
+                }
+            )
+        # Also expose any currently open projects not yet listed in UserSettings.
+        for pid, proj in self._projects.items():
+            if pid in seen or proj.state != "open":
+                continue
+            props = self._config_store.find_one(
+                id=ProjectProperties.id_for_project(pid)
+            )
+            title = (
+                props.title
+                if isinstance(props, ProjectProperties) and props.title
+                else proj.root.name or pid
+            )
+            home_page_id = (
+                props.home_page_id if isinstance(props, ProjectProperties) else None
+            )
+            result.append(
+                {
+                    "id": pid,
+                    "title": title,
+                    "uri": proj.root.as_uri(),
+                    "loaded": True,
+                    "home_page_id": home_page_id,
+                }
+            )
+        return result
+
+    async def ensure_project_loaded(self, project_id: str) -> ProjectFolderManager:
+        """Return the ProjectFolderManager, loading a tracked project if needed."""
+        existing = self._projects.get(project_id)
+        if (
+            existing is not None
+            and existing.state == "open"
+            and existing.pfm is not None
+        ):
+            return existing.pfm
+
+        settings = self._config_store.find_one(id="user-settings")
+        refs = (
+            list(settings.projects or []) if isinstance(settings, UserSettings) else []
+        )
+        ref = next(
+            (r for r in refs if isinstance(r, dict) and r.get("id") == project_id),
+            None,
+        )
+        if ref is None:
+            raise ProjectNotLoadedError(f"Unknown project '{project_id}'")
+        uri = ref.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            raise ProjectNotLoadedError(
+                f"Tracked project '{project_id}' has no file URI"
+            )
+        parsed = urlparse(uri.strip())
+        if parsed.scheme != "file" or parsed.netloc:
+            raise ValueError(f"Unsupported project URI for '{project_id}'")
+        repo_root = Path(url2pathname(unquote(parsed.path)))
+        if not repo_root.is_absolute():
+            raise ValueError(f"Project URI for '{project_id}' is not absolute")
+        await self.load_project(project_id, repo_root)
+        return self.project_folder_manager(project_id)
 
     async def save_changes(self, project_id: str, delta_data: dict) -> Delta:
         """Save a delta. Once admitted, the save finishes before the project unloads."""

@@ -37,6 +37,18 @@ REPO_PROPERTIES_JSON = "properties.json"
 # Bundled web-app build directory (vite outDir for BUILD_MODE=desktop).
 # Lives inside the package so it ships with the wheel.
 _BUNDLED_WEB_APP_DIST = Path(__file__).resolve().parent / "_web_app_dist"
+_BUNDLED_PHONE_LINK_DIST = Path(__file__).resolve().parent / "_phone_link_dist"
+
+
+def phone_link_static_build_path() -> Path | None:
+    """Locate the built desktop phone-link bundle (optional)."""
+    env_override = os.environ.get("PAMET_PHONE_LINK_DIST")
+    candidate = (
+        Path(env_override).expanduser() if env_override else _BUNDLED_PHONE_LINK_DIST
+    )
+    if (candidate / "index.html").exists():
+        return candidate
+    return None
 
 
 def web_app_static_build_path() -> Path:
