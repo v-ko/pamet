@@ -115,6 +115,7 @@ export class PametFacade extends PametStore {
     clipboardService: ClipboardService = new ClipboardService();
     private _historyStore: LockableStore = new LockableStore(PAMET_INMEMORY_STORE_CONFIG);
     private _replayService: ReplayService | null = null;
+    customFileUrlResolver: ((filePath: string) => string | null) | null = null;
 
     get historyStore(): LockableStore {
         return this._historyStore;

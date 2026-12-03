@@ -214,6 +214,13 @@ export class PageViewState {
         /* Adds a file URL to the page view state keyed by path.
          * If the path already exists, it will be overwritten.
          */
+        if (pamet.customFileUrlResolver) {
+            const resolved = pamet.customFileUrlResolver(filePath);
+            if (resolved) {
+                this.fileUrlsByPath.set(filePath, resolved);
+            }
+            return;
+        }
         const userId = pamet.appViewState.userId;
         const pametProjectId = pamet.appViewState.currentProjectId;
         if (!userId || !pametProjectId) {

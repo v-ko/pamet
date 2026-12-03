@@ -7,9 +7,12 @@
   "scripts": {
     "dev": "vite",
     "dev:desktop": "BUILD_MODE=desktop vite",
+    "dev:phone": "BUILD_MODE=phone vite --port 3011",
     "build": "tsc && vite build",
     "build:web": "tsc && BUILD_MODE=web vite build",
     "build:desktop": "tsc && BUILD_MODE=desktop vite build",
+    "build:phone": "tsc && BUILD_MODE=phone vite build",
+    "build:phone-link": "tsc && BUILD_MODE=phone-link vite build",
     "preview": "vite preview",
     "preview:desktop": "BUILD_MODE=desktop vite preview",
     "build:viewer": "vite build --config web-app/src/mini-viewer/vite.config.viewer.ts",
@@ -72,7 +75,7 @@
       ]
     },
     "moduleNameMapper": {
-      "\\.(css|less|scss|sass)$": "identity-obj-proxy",
+      "\\.(css|less|scss|sass|svg|png|jpg|jpeg|gif|webp)$": "identity-obj-proxy",
       "^sivkit/(.*)$": "<rootDir>/../sivkit/typescript/src/$1",
       "^@/(.*)$": "<rootDir>/web-app/src/$1"
     },

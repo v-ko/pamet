@@ -1,0 +1,8 @@
+{
+  "appId": "com.sivkit.pamet_phone",
+  "appName": "Pamet",
+  "webDir": "../web-app/dist-phone",
+  "server": {
+    "androidScheme": "https"
+  }
+}

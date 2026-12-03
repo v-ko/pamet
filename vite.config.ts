@@ -4,29 +4,51 @@ import * as path from 'path';
 import * as fs from 'fs';
 
 // https://vitejs.dev/config/
-// Support multiple build modes: 'web' (default) and 'desktop'
+// Support multiple build modes: 'web' (default), 'desktop', 'phone', 'phone-link'
 const buildMode = process.env.BUILD_MODE || 'web';
 const isDesktop = buildMode === 'desktop';
+const isPhone = buildMode === 'phone';
+const isPhoneLink = buildMode === 'phone-link';
 
 // Auto-detect local sivkit source for tandem development.
 // Falls back to the npm package if the sibling repo isn't present.
 const sivkitLocalPath = path.resolve(__dirname, '../sivkit/typescript/src');
 const sivkitDev = fs.existsSync(sivkitLocalPath);
 
+const modeRoot = isPhone
+  ? path.resolve(__dirname, 'web-app/src/phone')
+  : isPhoneLink
+    ? path.resolve(__dirname, 'web-app/src/phone-link')
+    : path.resolve(__dirname, 'web-app/src');
+
+const modeOutDir = isDesktop
+  ? path.resolve(__dirname, 'server/pamet/desktop_app/_web_app_dist')
+  : isPhoneLink
+    ? path.resolve(__dirname, 'server/pamet/desktop_app/_phone_link_dist')
+    : isPhone
+      ? path.resolve(__dirname, 'web-app/dist-phone')
+      : path.resolve(__dirname, 'web-app/dist');
+
+const modeInput = isPhone
+  ? path.resolve(__dirname, 'web-app/src/phone/index.html')
+  : isPhoneLink
+    ? path.resolve(__dirname, 'web-app/src/phone-link/index.html')
+    : path.resolve(__dirname, 'web-app/src/index.html');
+
 export default defineConfig({
-  root: './web-app/src',
-  publicDir: '../public',
+  root: modeRoot,
+  base: isPhone || isPhoneLink ? './' : '/',
+  publicDir: isPhone || isPhoneLink ? false : path.resolve(__dirname, 'web-app/public'),
   build: {
     // 'web' build → web-app/dist (served by the standalone web deployment)
-    // 'desktop' build → server/pamet/desktop_app/_web_app_dist so it ships
-    // inside the Python wheel and can be served by DesktopServer.
-    outDir: isDesktop
-      ? path.resolve(__dirname, 'server/pamet/desktop_app/_web_app_dist')
-      : '../dist',
+    // 'desktop' build → server/pamet/desktop_app/_web_app_dist (inside Python wheel)
+    // 'phone-link' build → server/pamet/desktop_app/_phone_link_dist (headless WebRTC relay)
+    // 'phone' build → web-app/dist-phone (wrapped by Capacitor Android in phone-app/)
+    outDir: modeOutDir,
     sourcemap: true,
     emptyOutDir: true,
     rollupOptions: {
-      input: path.resolve(__dirname, 'web-app/src/index.html'),
+      input: modeInput,
     }
   },
   worker: {
