@@ -22,15 +22,15 @@ import {
   DEFAULT_NOTE_HEIGHT,
   DEFAULT_NOTE_WIDTH,
   DEFAULT_TEXT_COLOR_ROLE,
+  DEFAULT_VIEW_HEIGHT,
   MAX_HEIGHT_SCALE,
   MIN_HEIGHT_SCALE,
+  NO_SCALE_LINE_SPACING,
 } from "@/app/constants";
 import type { MobileSyncController } from "./mobileSync";
 
-function clampViewportHeight(h: number): number {
-  const minH = 120;
-  const maxH = 18000;
-  return Math.max(minH, Math.min(maxH, h));
+export function clampViewportHeight(h: number): number {
+  return Math.max(MIN_HEIGHT_SCALE, Math.min(MAX_HEIGHT_SCALE, h));
 }
 
 function assertWritable(sync: MobileSyncController): boolean {
@@ -125,6 +125,7 @@ export function updateNoteContentAndStyle(
     url?: string;
     colorRole?: string;
     backgroundColorRole?: string;
+    image?: { path: string; width: number; height: number; hash: string };
   },
 ): boolean {
   if (!assertWritable(sync)) return false;
@@ -137,6 +138,9 @@ export function updateNoteContentAndStyle(
   if (patch.url !== undefined) {
     if (patch.url.trim()) nextContent.url = patch.url.trim();
     else delete nextContent.url;
+  }
+  if (patch.image !== undefined) {
+    nextContent.image = patch.image;
   }
 
   const nextStyle = {
@@ -309,7 +313,7 @@ export function fitPageToViewport(pageVS: PageViewState): void {
   if (notes.length === 0) {
     runInAction(() => {
       pageVS.viewportCenter = new Point2D([0, 0]);
-      pageVS.viewportHeight = 900;
+      pageVS.viewportHeight = DEFAULT_VIEW_HEIGHT;
       pageVS.renderIdx++;
     });
     return;
@@ -327,16 +331,21 @@ export function fitPageToViewport(pageVS: PageViewState): void {
     maxY = Math.max(maxY, r.bottom());
   }
 
-  const contentW = Math.max(200, maxX - minX);
-  const contentH = Math.max(200, maxY - minY);
-  const [, , viewW, viewH] = pageVS.viewportGeometry;
-  const aspect = viewW > 0 && viewH > 0 ? viewW / viewH : 0.6;
-  const pad = 1.25;
-  const neededH = Math.max(contentH * pad, (contentW * pad) / aspect);
+  const contentW = Math.max(160, maxX - minX);
+  const contentH = Math.max(120, maxY - minY);
+  const [, , rawW, rawH] = pageVS.viewportGeometry;
+  const viewW = rawW > 0 ? rawW : 390;
+  const viewH = rawH > 0 ? rawH : 740;
+  // Account for top & bottom floating chrome bars on mobile
+  const usableW = Math.max(160, viewW - 32);
+  const usableH = Math.max(200, viewH - 168);
+  const pad = 1.15;
+  const targetScale = Math.min(usableW / (contentW * pad), usableH / (contentH * pad), 1.35);
+  const targetHeight = clampViewportHeight(NO_SCALE_LINE_SPACING / Math.max(0.05, targetScale));
 
   runInAction(() => {
     pageVS.viewportCenter = new Point2D([(minX + maxX) / 2, (minY + maxY) / 2]);
-    pageVS.viewportHeight = clampViewportHeight(neededH);
+    pageVS.viewportHeight = targetHeight;
     pageVS.renderIdx++;
   });
 }
@@ -345,13 +354,19 @@ export function centerOnNote(pageVS: PageViewState, noteId: string): void {
   const nvs = pageVS.noteViewStatesById.get(noteId);
   if (!nvs) return;
   const r = nvs.note().rect();
-  const [, , viewW, viewH] = pageVS.viewportGeometry;
-  const aspect = viewW > 0 && viewH > 0 ? viewW / viewH : 0.6;
-  const targetH = Math.max(r.height * 2.2, (r.width * 1.4) / aspect, 480);
+  const [, , rawW, rawH] = pageVS.viewportGeometry;
+  const viewW = rawW > 0 ? rawW : 390;
+  const viewH = rawH > 0 ? rawH : 740;
+  const targetScale = Math.min(
+    (viewW * 0.8) / Math.max(120, r.width),
+    (viewH * 0.45) / Math.max(80, r.height),
+    1.15,
+  );
+  const targetHeight = clampViewportHeight(NO_SCALE_LINE_SPACING / Math.max(0.1, targetScale));
 
   runInAction(() => {
     pageVS.viewportCenter = r.center();
-    pageVS.viewportHeight = clampViewportHeight(targetH);
+    pageVS.viewportHeight = targetHeight;
     pageVS.renderIdx++;
   });
 }

@@ -43,6 +43,7 @@ export class PhoneViewState {
   editingNoteId: string | null = null;
   selectedNoteId: string | null = null;
   connectFromNoteId: string | null = null;
+  pendingFocusNoteId: string | null = null;
   searchQuery = "";
 
   themePreference: ThemePreference = ThemePreference.Auto;
