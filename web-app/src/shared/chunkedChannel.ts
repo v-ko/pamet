@@ -12,10 +12,13 @@ import type { SyncTransport } from "sivkit/storage/sync/SyncTransport";
 
 export const CHUNK_PREFIX = '{"__pchunk":1,';
 export const MAX_CHUNK_CHARS = 12_000;
+export const MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
+export const MAX_CHUNKS_PER_MESSAGE = Math.ceil(MAX_MESSAGE_CHARS / MAX_CHUNK_CHARS);
 const HIGH_WATER_BYTES = 1024 * 1024;
 const LOW_WATER_BYTES = 256 * 1024;
+const MAX_OUT_QUEUE_CHARS = 32 * 1024 * 1024;
+const MAX_PARTIAL_CHARS = 64 * 1024 * 1024;
 const MAX_INFLIGHT_MESSAGES = 64;
-const MAX_CHUNKS_PER_MESSAGE = 2048;
 
 export interface MinimalDataChannel {
   readonly readyState: RTCDataChannelState;
@@ -38,13 +41,16 @@ interface ChunkEnvelope {
 interface PartialMessage {
   total: number;
   received: number;
+  receivedChars: number;
   parts: (string | undefined)[];
 }
 
 export class ChunkedDataChannel {
   private readonly channel: MinimalDataChannel;
   private readonly outQueue: string[] = [];
+  private outQueueChars = 0;
   private readonly partials = new Map<number, PartialMessage>();
+  private partialChars = 0;
   private nextMsgId = 1;
   private openNotified = false;
   private closeNotified = false;
@@ -71,7 +77,9 @@ export class ChunkedDataChannel {
 
   private readonly handleClose = () => {
     this.outQueue.length = 0;
+    this.outQueueChars = 0;
     this.partials.clear();
+    this.partialChars = 0;
     this.notifyClose();
   };
 
@@ -139,12 +147,26 @@ export class ChunkedDataChannel {
     if (this.disposed || this.channel.readyState !== "open") {
       throw new Error("ChunkedDataChannel is not open");
     }
+    if (data.length > MAX_MESSAGE_CHARS) {
+      const err = new Error(
+        `Message size (${data.length} chars) exceeds maximum (${MAX_MESSAGE_CHARS} chars)`,
+      );
+      this.failAndClose();
+      throw err;
+    }
     if (data.length <= MAX_CHUNK_CHARS && !data.startsWith(CHUNK_PREFIX)) {
       this.enqueueFrame(data);
       return;
     }
     const id = this.nextMsgId++;
     const total = Math.max(1, Math.ceil(data.length / MAX_CHUNK_CHARS));
+    if (total > MAX_CHUNKS_PER_MESSAGE) {
+      const err = new Error(
+        `Chunk count (${total}) exceeds maximum (${MAX_CHUNKS_PER_MESSAGE})`,
+      );
+      this.failAndClose();
+      throw err;
+    }
     for (let i = 0; i < total; i++) {
       const slice = data.slice(i * MAX_CHUNK_CHARS, (i + 1) * MAX_CHUNK_CHARS);
       const envelope: ChunkEnvelope = { __pchunk: 1, id, i, n: total, d: slice };
@@ -156,12 +178,19 @@ export class ChunkedDataChannel {
     if (this.disposed) return;
     this.disposed = true;
     this.outQueue.length = 0;
+    this.outQueueChars = 0;
     this.partials.clear();
+    this.partialChars = 0;
     this.detach();
     if (this.channel.readyState === "open" || this.channel.readyState === "connecting") {
       this.channel.close();
     }
     this.notifyClose();
+  }
+
+  private failAndClose(): void {
+    this._onError?.();
+    this.close();
   }
 
   private detach(): void {
@@ -173,7 +202,12 @@ export class ChunkedDataChannel {
   }
 
   private enqueueFrame(frame: string): void {
+    if (this.outQueueChars + frame.length > MAX_OUT_QUEUE_CHARS) {
+      this.failAndClose();
+      throw new Error("ChunkedDataChannel outbound queue overflow");
+    }
     this.outQueue.push(frame);
+    this.outQueueChars += frame.length;
     this.flush();
   }
 
@@ -184,6 +218,7 @@ export class ChunkedDataChannel {
         return;
       }
       const next = this.outQueue.shift()!;
+      this.outQueueChars = Math.max(0, this.outQueueChars - next.length);
       this.channel.send(next);
     }
   }
@@ -206,11 +241,15 @@ export class ChunkedDataChannel {
       typeof env.i !== "number" ||
       typeof env.n !== "number" ||
       typeof env.d !== "string" ||
+      !Number.isInteger(env.i) ||
+      !Number.isInteger(env.n) ||
       env.n < 1 ||
       env.n > MAX_CHUNKS_PER_MESSAGE ||
       env.i < 0 ||
       env.i >= env.n
     ) {
+      // Fail explicitly rather than silently dropping frames and stalling sync.
+      this.failAndClose();
       return;
     }
     if (env.n === 1) {
@@ -220,22 +259,29 @@ export class ChunkedDataChannel {
     let entry = this.partials.get(env.id);
     if (!entry) {
       if (this.partials.size >= MAX_INFLIGHT_MESSAGES) {
-        const oldestKey = this.partials.keys().next().value;
-        if (oldestKey !== undefined) this.partials.delete(oldestKey);
+        this.failAndClose();
+        return;
       }
-      entry = { total: env.n, received: 0, parts: new Array(env.n) };
+      entry = { total: env.n, received: 0, receivedChars: 0, parts: new Array(env.n) };
       this.partials.set(env.id, entry);
     }
     if (entry.total !== env.n) {
-      this.partials.delete(env.id);
+      this.failAndClose();
       return;
     }
     if (entry.parts[env.i] === undefined) {
+      if (this.partialChars + env.d.length > MAX_PARTIAL_CHARS) {
+        this.failAndClose();
+        return;
+      }
       entry.parts[env.i] = env.d;
       entry.received += 1;
+      entry.receivedChars += env.d.length;
+      this.partialChars += env.d.length;
     }
     if (entry.received === entry.total) {
       this.partials.delete(env.id);
+      this.partialChars = Math.max(0, this.partialChars - entry.receivedChars);
       this._onMessage?.(entry.parts.join(""));
     }
   }

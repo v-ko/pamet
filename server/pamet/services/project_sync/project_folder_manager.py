@@ -317,14 +317,26 @@ class ProjectFolderManager:
 
     # -- Saving edits (user edits → filesystem) --------------------------------
 
-    async def _write_applied_delta(self, applied: Delta) -> None:
+    async def _write_applied_delta(
+        self,
+        applied: Delta,
+        *,
+        pre_serialized: (
+            tuple[list[Any], list[tuple[Any, tuple[str, ...]]]] | None
+        ) = None,
+        return_succeeded_targets: list[str] | None = None,
+    ) -> None:
         """Write an already-applied delta's affected pages to disk.
 
         Must be called while holding ``self.mutation_lock``. Updates
         ``disk_index``, ``state["errors"]``, ``backup_service``, and
         ``unknown_fields``. Raises ``FileSaveError`` on the first write failure.
         """
-        deletes, writes = self._serialize_changes(applied)
+        deletes, writes = (
+            pre_serialized
+            if pre_serialized is not None
+            else self._serialize_changes(applied)
+        )
         delete_owners = {
             rel: entry.ids[0]
             for rel, entry in self.disk_index.items()
@@ -337,6 +349,12 @@ class ProjectFolderManager:
         results = [(result, ()) for result in deleted]
         results += [(result, ids) for result, (_, ids) in zip(written, writes)]
         self._update_disk_index(results)
+        if return_succeeded_targets is not None:
+            for result, _ in results:
+                if result.error is None:
+                    return_succeeded_targets.append(target(result.change))
+                    if getattr(result.change, "rel", None):
+                        return_succeeded_targets.append(result.change.rel)
         for result, ids in results:
             page_id = ids[0] if ids else delete_owners.get(result.change.rel)
             if page_id is None:
@@ -372,6 +390,13 @@ class ProjectFolderManager:
             if dup_paths:
                 self.fs_watcher.invalidate(dup_paths)
 
+    def stage_applied_delta(
+        self, applied: Delta
+    ) -> tuple[list[Any], list[tuple[Any, tuple[str, ...]]]]:
+        """Validate and snapshot disk changes synchronously right after store apply."""
+        self._assert_valid_post_apply_page_paths(applied)
+        return self._serialize_changes(applied)
+
     async def save(self, delta_data: dict[str, Any]) -> Delta:
         """Check, apply and write a wire-format delta, one save at a time.
 
@@ -397,38 +422,94 @@ class ProjectFolderManager:
                 self.state["saving"] = False
                 self.notify_state_changed()
 
-    async def persist_applied_delta(self, applied: Delta) -> None:
+    async def persist_applied_delta(
+        self,
+        applied: Delta,
+        *,
+        pre_serialized: (
+            tuple[list[Any], list[tuple[Any, tuple[str, ...]]]] | None
+        ) = None,
+    ) -> bool:
         """Persist a delta already applied to ``self.store`` (e.g. from WSSS).
 
         Validates affected page paths, writes `.canvas` files, and emits the
-        delta to desktop SSE subscribers. Rolls back the in-memory store on
-        validation or disk failure so remote WSSS clients stay consistent.
+        delta to desktop SSE subscribers. On failure, rolls back the in-memory
+        store and restores any partially written files on disk so desktop,
+        disk, and WSSS clients remain consistent.
         """
         if applied.is_empty():
-            return
+            return True
         async with self.mutation_lock:
             self.state["saving"] = True
             self.notify_state_changed()
+            succeeded_targets: list[str] = []
             try:
-                self._assert_valid_post_apply_page_paths(applied)
-                await self._write_applied_delta(applied)
+                if pre_serialized is None:
+                    self._assert_valid_post_apply_page_paths(applied)
+                await self._write_applied_delta(
+                    applied,
+                    pre_serialized=pre_serialized,
+                    return_succeeded_targets=succeeded_targets,
+                )
             except BaseException:
                 log.exception(
                     "Failed to persist WSSS delta for project %s; rolling back",
                     self.project_id,
                 )
+                reversed_delta = applied.reversed()
                 try:
-                    self.store.apply_delta(applied.reversed())
+                    self.store.apply_delta(reversed_delta)
                 except Exception:
                     log.exception(
                         "Failed to roll back WSSS delta for project %s",
                         self.project_id,
                     )
-                return
+                if succeeded_targets:
+                    await self._restore_partial_disk_changes(
+                        reversed_delta, set(succeeded_targets)
+                    )
+                return False
             finally:
                 self.state["saving"] = False
                 self.notify_state_changed()
         self._emit_delta(applied)
+        return True
+
+    async def _restore_partial_disk_changes(
+        self, reversed_delta: Delta, succeeded_targets: set[str]
+    ) -> None:
+        """Best-effort restore of files that succeeded before another file failed."""
+        try:
+            rev_deletes, rev_writes = self._serialize_changes(reversed_delta)
+            filtered_deletes = [
+                d
+                for d in rev_deletes
+                if d.rel in succeeded_targets or target(d) in succeeded_targets
+            ]
+            filtered_writes = [
+                (w, ids)
+                for w, ids in rev_writes
+                if w.rel in succeeded_targets or target(w) in succeeded_targets
+            ]
+            if not filtered_deletes and not filtered_writes:
+                return
+            deleted, written = await write_changes(
+                self.repo_root,
+                filtered_deletes,
+                [change for change, _ in filtered_writes],
+            )
+            results: list[tuple[ApplyResult, tuple[str, ...]]] = [
+                (result, ()) for result in deleted
+            ]
+            results += [
+                (result, ids) for result, (_, ids) in zip(written, filtered_writes)
+            ]
+            self._update_disk_index(results)
+        except Exception:
+            log.exception(
+                "Failed to restore partially written files for project %s",
+                self.project_id,
+            )
 
     def _assert_valid_post_apply_page_paths(self, applied: Delta) -> None:
         """Validate page paths touched by an already-applied delta."""

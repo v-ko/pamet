@@ -27,6 +27,7 @@ dependencies = [
     'markdown',
     'bleach',
     'watchdog',
+    'segno',
 ]
 # readme =
 classifiers = [
@@ -66,5 +67,6 @@ exclude = ["web_app*"]
 # mini-viewer template/css/js used by canvas_html for v4→v5 migration.
 "pamet" = [
     "desktop_app/_web_app_dist/**/*",
+    "desktop_app/_phone_link_dist/**/*",
     "resources/mini_viewer/*",
 ]

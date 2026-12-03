@@ -9,7 +9,6 @@ import type { TrustedDevice, TrustStore } from "sivkit/peers/trust";
 import { type Account, type Envelope, XmppSignaling } from "sivkit/peers/xmppSignaling";
 import { loadIdentity } from "../shared/identity";
 import {
-  CONFIG_SYNC_CHANNEL,
   createPametDataLink,
   parseProjectChannelLabel,
   RPC_CHANNEL,
@@ -108,7 +107,11 @@ export async function startPhoneLink(log: Log): Promise<void> {
     password = pending;
     newPassword = null;
     log("changed XMPP password");
-    await postDesktop("/phone/password-changed", {}).catch(fail);
+    await postDesktop("/phone/password-changed", {
+      new_password: pending,
+      service: cfg.account!.service,
+      account: cfg.account!.account,
+    }).catch(fail);
   }
 
   async function showOffer() {
@@ -144,7 +147,9 @@ export async function startPhoneLink(log: Log): Promise<void> {
 
   const relays = new Map<string, () => void>();
   const resolveRelayPath = (label: string): string | null => {
-    if (label === CONFIG_SYNC_CHANNEL) return "/phone/ws/config";
+    // Do not expose desktop writable config sync to the phone: project list
+    // discovery goes through read-only RPC (`projects.list`) so a paired phone
+    // cannot redefine tracked desktop project folders.
     if (label === RPC_CHANNEL) return "/phone/ws/rpc";
     const projectId = parseProjectChannelLabel(label);
     if (projectId) return `/phone/ws/project/${encodeURIComponent(projectId)}`;

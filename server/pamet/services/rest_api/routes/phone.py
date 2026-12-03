@@ -175,38 +175,26 @@ async def post_phone_device(request: Request, payload: dict = Body(...)):
 @phone_router.post(
     "/phone/password-changed", dependencies=[Depends(require_desktop_auth)]
 )
-async def post_phone_password_changed(request: Request):
-    _phone_service(request).password_changed()
-    return {"ok": True}
+async def post_phone_password_changed(
+    request: Request, payload: dict | None = Body(default=None)
+):
+    body = payload if isinstance(payload, dict) else {}
+    rotated_password = body.get("new_password")
+    service = body.get("service")
+    account = body.get("account")
+    updated = _phone_service(request).password_changed(
+        rotated_password=(
+            str(rotated_password) if isinstance(rotated_password, str) else None
+        ),
+        service=str(service) if isinstance(service, str) else None,
+        account=str(account) if isinstance(account, str) else None,
+    )
+    return {"ok": updated}
 
 
 # ---------------------------------------------------------------------------
 # WebSocket Sync & RPC routes (relayed over WebRTC by desktop phone-link)
 # ---------------------------------------------------------------------------
-
-
-@phone_router.websocket("/phone/ws/config")
-async def phone_config_ws(websocket: WebSocket):
-    ok, subprotocol = _authenticate_ws(websocket)
-    if not ok:
-        await websocket.close(code=4401, reason="Unauthorized")
-        return
-
-    dss = pamet.desktop_storage_service()
-    try:
-        unregister = dss.register_close_callback(
-            lambda: asyncio.create_task(
-                _close_ws_quietly(websocket, 1001, "Desktop storage closing")
-            )
-        )
-    except StorageClosingError:
-        await websocket.close(code=1001, reason="Desktop storage closing")
-        return
-
-    try:
-        await dss.config_sync_endpoint.serve(websocket, subprotocol=subprotocol)
-    finally:
-        unregister()
 
 
 @phone_router.websocket("/phone/ws/project/{project_id}")

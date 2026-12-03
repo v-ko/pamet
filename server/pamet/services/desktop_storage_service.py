@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +13,13 @@ from urllib.request import url2pathname
 from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
 from sivkit.storage.origin import Origin
-from sivkit.storage.starlette_sync import StarletteSyncEndpoint
+from sivkit.storage.starlette_sync import (
+    SCHEMA_VERSION_MISMATCH_CLOSE_CODE,
+    StarletteSyncEndpoint,
+)
+from sivkit.storage.vcs_adapter import SchemaVersionMismatchError
+from sivkit.storage.websocket_sync_service import WebSocketSyncService
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from pamet.model.config import ProjectProperties, UserSettings
 from pamet.model.page import Page
@@ -41,6 +47,57 @@ class StorageClosingError(RuntimeError):
     pass
 
 
+class _SerializedProjectSyncEndpoint(StarletteSyncEndpoint):
+    """StarletteSyncEndpoint that serializes client deltas with disk commits.
+
+    Each incoming WSSS client delta waits for any in-flight persistence or
+    desktop mutation before entering the store, and its WSSS ``ack`` is held
+    until disk persistence finishes (or rolls back cleanly).
+    """
+
+    def __init__(
+        self,
+        store: InMemoryStore,
+        *,
+        before_client_delta: Callable[[], Awaitable[None]],
+        before_send_ack: Callable[[], Awaitable[None]],
+    ) -> None:
+        super().__init__(store, role="authority")
+        self._before_client_delta = before_client_delta
+        self._before_send_ack = before_send_ack
+
+    async def serve(
+        self, websocket: WebSocket, *, subprotocol: str | None = None
+    ) -> None:
+        await websocket.accept(subprotocol=subprotocol)
+        assert self._store is not None
+        sync = WebSocketSyncService(self._store, role=self._role, **self._kwargs)
+
+        async def send(msg: dict) -> None:
+            if msg.get("type") == "ack":
+                await self._before_send_ack()
+            await websocket.send_json(msg)
+
+        async def receive() -> dict:
+            msg = await websocket.receive_json()
+            if isinstance(msg, dict) and msg.get("type") == "delta":
+                await self._before_client_delta()
+            return msg
+
+        self._active_origins.add(sync.origin)
+        try:
+            await sync.run(send, receive)
+        except* SchemaVersionMismatchError as eg:
+            await websocket.close(
+                code=SCHEMA_VERSION_MISMATCH_CLOSE_CODE,
+                reason=str(eg.exceptions[0]),
+            )
+        except* WebSocketDisconnect:
+            pass
+        finally:
+            self._active_origins.discard(sync.origin)
+
+
 @dataclass
 class _Project:
     root: Path
@@ -51,9 +108,14 @@ class _Project:
     history: FullChangeHistoryService | None = None
     sync_endpoint: StarletteSyncEndpoint | None = None
     store_sync_callback: Callable[[Delta, Origin | None], None] | None = None
+    wsss_persist_task: asyncio.Task | None = None
     backup_error: str | None = None
     close_callbacks: set[Callable[[], None]] = field(default_factory=set)
     pending_operations: set[asyncio.Task] = field(default_factory=set)
+
+    async def drain_wsss_persistence(self) -> None:
+        while self.wsss_persist_task is not None and not self.wsss_persist_task.done():
+            await asyncio.shield(self.wsss_persist_task)
 
 
 def _observe_task(task: asyncio.Task) -> None:
@@ -285,8 +347,20 @@ class DesktopStorageService:
             project.history = FullChangeHistoryService(
                 project.root / ".pamet" / "change-history.db"
             )
-            project.sync_endpoint = StarletteSyncEndpoint(
-                project.pfm.store, role="authority"
+
+            async def _before_client_delta() -> None:
+                await project.drain_wsss_persistence()
+                if project.pfm is not None:
+                    async with project.pfm.mutation_lock:
+                        pass
+
+            async def _before_send_ack() -> None:
+                await project.drain_wsss_persistence()
+
+            project.sync_endpoint = _SerializedProjectSyncEndpoint(
+                project.pfm.store,
+                before_client_delta=_before_client_delta,
+                before_send_ack=_before_send_ack,
             )
 
             def _on_wsss_changes(delta: Delta, origin: Origin | None = None) -> None:
@@ -295,7 +369,32 @@ class DesktopStorageService:
                     return
                 if self.closing or project.state != "open" or project.pfm is None:
                     return
-                task = asyncio.create_task(project.pfm.persist_applied_delta(delta))
+                pfm = project.pfm
+                try:
+                    staged = pfm.stage_applied_delta(delta)
+                except Exception:
+                    log.exception(
+                        "Rejected WSSS delta for project %s; rolling back synchronously",
+                        project_id,
+                    )
+                    try:
+                        pfm.store.apply_delta(delta.reversed())
+                    except Exception:
+                        log.exception(
+                            "Failed synchronous WSSS rollback for project %s",
+                            project_id,
+                        )
+                    return
+
+                prev_task = project.wsss_persist_task
+
+                async def _persist_in_order() -> None:
+                    if prev_task is not None and not prev_task.done():
+                        await asyncio.shield(prev_task)
+                    await pfm.persist_applied_delta(delta, pre_serialized=staged)
+
+                task = asyncio.create_task(_persist_in_order())
+                project.wsss_persist_task = task
                 project.pending_operations.add(task)
                 task.add_done_callback(project.pending_operations.discard)
                 task.add_done_callback(_observe_task)

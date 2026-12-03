@@ -97,16 +97,49 @@ def test_phone_service_pairing_and_unpair_rotates_password(tmp_path: Path, monke
         assert link_cfg["new_password"]
         assert link_cfg["new_password"] != link_cfg["account"]["password"]
 
-        # Confirming password rotation promotes new_password -> password
+        # A restart while password rotation is pending must still autostart to finish it,
+        # and resaving the same account with a blank password must preserve new_password.
+        assert server.phone_service.should_autostart() is True
+        resave = client.post(
+            "/phone/account",
+            headers=headers,
+            json={
+                "service": "wss://xmpp.example.org/ws",
+                "account": "alice@example.org",
+                "password": "",
+            },
+        )
+        assert resave.status_code == 200
+        assert (
+            client.get("/phone/link-config", headers=headers).json()["new_password"]
+            == link_cfg["new_password"]
+        )
+
+        # Stale password-changed report with mismatched password is ignored
+        stale = client.post(
+            "/phone/password-changed",
+            headers=headers,
+            json={"new_password": "wrong-old-rotation"},
+        )
+        assert stale.status_code == 200
+        assert stale.json()["ok"] is False
+
+        # Confirming password rotation with matching password promotes new_password -> password
         rotated = client.post(
             "/phone/password-changed",
             headers=headers,
-            json={},
+            json={
+                "new_password": link_cfg["new_password"],
+                "service": "wss://xmpp.example.org/ws",
+                "account": "alice@example.org",
+            },
         )
         assert rotated.status_code == 200
+        assert rotated.json()["ok"] is True
         link_cfg2 = client.get("/phone/link-config", headers=headers).json()
         assert link_cfg2["account"]["password"] == link_cfg["new_password"]
         assert not link_cfg2["new_password"]
+        assert server.phone_service.should_autostart() is False
 
         # phone.json is created with owner-only permissions
         phone_json = tmp_path / "config" / "phone.json"
@@ -319,3 +352,145 @@ def test_phone_rpc_projects_and_files_roundtrip_and_path_safety(
                 {"project_id": project_id, "path": "../../etc/passwd"},
             )
             assert "error" in traversal
+
+
+def test_phone_wsss_serializes_failed_write_rollback_and_blocks_config_ws(
+    tmp_path: Path, monkeypatch
+):
+    from pamet.services.project_sync import project_folder_manager as pfm_mod
+
+    ApplyResult = pfm_mod.ApplyResult
+
+    monkeypatch.setattr(ConfigFileManager, "_app_config_files", lambda _: [])
+    monkeypatch.setattr(DesktopServer, "_pick_port", staticmethod(lambda _: 0))
+    project_dir = tmp_path / "proj_fail"
+    page_a = _seed_project(project_dir)
+    page_b = Page(path="second")
+    (project_dir / "second.canvas.html").write_text(
+        json.dumps({**dump_to_dict(page_b), "notes": [], "arrows": []}),
+        encoding="utf-8",
+    )
+
+    server = DesktopServer(config_dir=tmp_path / "config")
+    headers = _auth_headers(server)
+    project_id = "fail-proj"
+
+    with TestClient(server.app) as client:
+        # Phone config WS must not be exposed to paired phones
+        with pytest.raises(Exception):
+            with client.websocket_connect(
+                "/phone/ws/config",
+                subprotocols=["pamet-token", server.desktop_access_token],
+            ):
+                pass
+
+        assert (
+            client.put(
+                f"/desktop/projects/{project_id}/bridge",
+                headers=headers,
+                json={"uri": project_dir.as_uri()},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                f"/desktop/projects/{project_id}/properties", headers=headers
+            ).status_code
+            == 200
+        )
+
+        # Force a partial multi-file write failure on the first edit: page_a succeeds, page_b fails
+        orig_write_changes = pfm_mod.write_changes
+        fail_once = {"armed": True}
+
+        async def flaky_write_changes(root, deletes, writes):
+            if fail_once["armed"] and len(writes) >= 2:
+                fail_once["armed"] = False
+                # Write first file cleanly, fail second file
+                deleted, ok_first = await orig_write_changes(root, deletes, [writes[0]])
+                failed_second = ApplyResult(
+                    change=writes[1], error=OSError("disk full")
+                )
+                return deleted, [ok_first[0], failed_second]
+            return await orig_write_changes(root, deletes, writes)
+
+        monkeypatch.setattr(pfm_mod, "write_changes", flaky_write_changes)
+
+        with client.websocket_connect(
+            f"/phone/ws/project/{project_id}",
+            subprotocols=["pamet-token", server.desktop_access_token],
+        ) as ws:
+            init_msg = json.loads(ws.receive_text())
+            seq = init_msg["seq"]
+
+            # Edit 1 touches BOTH page_a and page_b (triggers partial disk failure -> rollback)
+            note_a = CardNote(
+                parent_id=page_a.id,
+                geometry=(10.0, 10.0, 120.0, 60.0),
+                content={"text": "Should be rolled back from page A"},
+            )
+            note_b = CardNote(
+                parent_id=page_b.id,
+                geometry=(10.0, 10.0, 120.0, 60.0),
+                content={"text": "Fails on page B"},
+            )
+            # Edit 2 arrives immediately after Edit 1 and must survive intact
+            note_ok = CardNote(
+                parent_id=page_a.id,
+                geometry=(200.0, 200.0, 140.0, 60.0),
+                content={"text": "Second edit survives"},
+            )
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "delta",
+                        "seq": seq + 1,
+                        "delta": {
+                            f"create-{note_a.id}": [
+                                note_a.id,
+                                {},
+                                dump_to_dict(note_a),
+                            ],
+                            f"create-{note_b.id}": [
+                                note_b.id,
+                                {},
+                                dump_to_dict(note_b),
+                            ],
+                        },
+                    }
+                )
+            )
+            ws.send_text(
+                json.dumps(
+                    {
+                        "type": "delta",
+                        "seq": seq + 2,
+                        "delta": {
+                            f"create-{note_ok.id}": [
+                                note_ok.id,
+                                {},
+                                dump_to_dict(note_ok),
+                            ],
+                        },
+                    }
+                )
+            )
+
+            # Drain acks + rollback delta until seq+2 is acknowledged
+            saw_ack_2 = False
+            saw_rollback_delta = False
+            for _ in range(10):
+                msg = json.loads(ws.receive_text())
+                if msg["type"] == "delta":
+                    saw_rollback_delta = True
+                if msg["type"] == "ack" and msg["seq"] == seq + 2:
+                    saw_ack_2 = True
+                    break
+
+            assert saw_ack_2
+            assert saw_rollback_delta
+
+            # Disk must have Edit 2 and must NOT contain rolled-back Edit 1
+            page_a_text = (project_dir / "page.canvas.html").read_text(encoding="utf-8")
+            assert "Second edit survives" in page_a_text
+            assert "Should be rolled back from page A" not in page_a_text

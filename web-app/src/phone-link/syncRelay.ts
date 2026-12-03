@@ -11,6 +11,7 @@ type Log = (line: string) => void;
 const SESSION_ACTIVE_CLOSE_CODE = 4409;
 const MAX_BUSY_RETRIES = 10;
 const BUSY_RETRY_MS = 100;
+const MAX_RELAY_QUEUE_CHARS = 16 * 1024 * 1024;
 
 export function relayDataChannel(
   channel: RTCDataChannel,
@@ -24,6 +25,7 @@ export function relayDataChannel(
   const label = channel.label || wsPath;
   const chunked = new ChunkedDataChannel(channel);
   const queued: string[] = [];
+  let queuedChars = 0;
   let ws: WebSocket | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retries = 0;
@@ -34,6 +36,7 @@ export function relayDataChannel(
     closed = true;
     clearTimeout(retryTimer);
     queued.length = 0;
+    queuedChars = 0;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       ws.close();
     }
@@ -53,6 +56,7 @@ export function relayDataChannel(
       log(`${label} relay connected`);
       for (const msg of queued) socket.send(msg);
       queued.length = 0;
+      queuedChars = 0;
     };
 
     socket.onmessage = (event) => {
@@ -90,7 +94,13 @@ export function relayDataChannel(
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(data);
     } else {
+      if (queuedChars + data.length > MAX_RELAY_QUEUE_CHARS) {
+        log(`${label} relay inbound queue overflow; closing`);
+        stop();
+        return;
+      }
       queued.push(data);
+      queuedChars += data.length;
     }
   };
 

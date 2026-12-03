@@ -125,4 +125,22 @@ describe("ChunkedDataChannel & PametRpcClient", () => {
     rawPhone.close();
     await expect(pending).rejects.toThrow(/closed|disconnect/i);
   });
+
+  test("fails explicitly and closes channel when receiving invalid/oversized chunk headers", () => {
+    const [rawA, rawB] = FakeDataChannel.pair();
+    const b = new ChunkedDataChannel(rawB);
+    let errored = false;
+    let closed = false;
+    b.onError = () => {
+      errored = true;
+    };
+    b.onClose = () => {
+      closed = true;
+    };
+
+    rawA.send(JSON.stringify({ __pchunk: 1, id: 1, i: 0, n: 999_999, d: "x" }));
+    expect(errored).toBe(true);
+    expect(closed).toBe(true);
+    expect(b.isOpen).toBe(false);
+  });
 });

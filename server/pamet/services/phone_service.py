@@ -8,8 +8,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import segno
-
 from pamet.services.phone_config import load_phone_config, save_phone_config
 
 log = logging.getLogger(__name__)
@@ -63,6 +61,8 @@ class PhoneService:
     def pairing_qr(self) -> str:
         if not self._pairing_text:
             return ""
+        import segno
+
         return segno.make_qr(self._pairing_text).png_data_uri(scale=5)
 
     @property
@@ -79,9 +79,10 @@ class PhoneService:
         )
 
     def should_autostart(self) -> bool:
+        # Always resume pending XMPP password rotation even when listening is disabled.
         return self.has_account and bool(
-            self._config.get("enabled")
-            and (self._config.get("device") or self._config.get("new_password"))
+            self._config.get("new_password")
+            or (self._config.get("enabled") and self._config.get("device"))
         )
 
     # -- Snapshots -----------------------------------------------------------
@@ -124,17 +125,26 @@ class PhoneService:
     ) -> dict[str, Any]:
         cleaned_service = service.strip()
         cleaned_account = account.strip()
+        explicit_password = password is not None and password != ""
+        same_account = cleaned_service == self._config.get(
+            "service", ""
+        ) and cleaned_account == self._config.get("account", "")
         next_password = (
-            password
-            if password is not None and password != ""
-            else self._config.get("password", "")
+            password if explicit_password else self._config.get("password", "")
+        )
+        # Preserve an in-flight password rotation if the user resaved the same
+        # account without entering a replacement password.
+        next_new_password = (
+            self._config.get("new_password")
+            if same_account and not explicit_password
+            else None
         )
         self._config = {
             **self._config,
             "service": cleaned_service,
             "account": cleaned_account,
             "password": next_password,
-            "new_password": None,
+            "new_password": next_new_password,
         }
         self._persist()
         self._notify()
@@ -242,10 +252,22 @@ class PhoneService:
             self._notify()
         return self.ui_snapshot()
 
-    def password_changed(self) -> None:
+    def password_changed(
+        self,
+        *,
+        rotated_password: str | None = None,
+        service: str | None = None,
+        account: str | None = None,
+    ) -> bool:
         new_password = self._config.get("new_password")
         if not new_password:
-            return
+            return False
+        if rotated_password is not None and rotated_password != new_password:
+            return False
+        if service is not None and service != self._config.get("service"):
+            return False
+        if account is not None and account != self._config.get("account"):
+            return False
         self._config = {
             **self._config,
             "password": new_password,
@@ -258,3 +280,4 @@ class PhoneService:
         else:
             self._status = "XMPP password changed"
         self._notify()
+        return True

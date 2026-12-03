@@ -10,7 +10,7 @@
     "dev:phone": "BUILD_MODE=phone vite --port 3011",
     "build": "tsc && vite build",
     "build:web": "tsc && BUILD_MODE=web vite build",
-    "build:desktop": "tsc && BUILD_MODE=desktop vite build",
+    "build:desktop": "tsc && BUILD_MODE=desktop vite build && BUILD_MODE=phone-link vite build",
     "build:phone": "tsc && BUILD_MODE=phone vite build",
     "build:phone-link": "tsc && BUILD_MODE=phone-link vite build",
     "preview": "vite preview",
