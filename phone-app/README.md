@@ -1,6 +1,6 @@
-# Pamet Mobile (Capacitor Android)
+# Pamet Mobile (Android via `sivkit-webview`)
 
-Thin Capacitor wrapper around `web-app/dist-phone` (built from `web-app/src/phone/`), mirroring Vii Phone's architecture.
+Lean native Kotlin Android WebView host (`SivkitWebActivity` from `../../../sivkit/android`) serving `web-app/dist-phone` (built from `web-app/src/phone/`) via Gradle's `SyncPhoneWebAssetsTask`, matching Vii Phone's architecture.
 
 ## Development (browser)
 
@@ -9,17 +9,21 @@ Thin Capacitor wrapper around `web-app/dist-phone` (built from `web-app/src/phon
 npm run dev:phone
 ```
 
-## Build & Android Sync
+## Build & Android Install
 
 ```bash
 # Build desktop phone-link relay + desktop app (for Pamet Desktop):
-npm run build:phone-link
 npm run build:desktop
 
-# Build mobile web bundle and sync into Capacitor Android:
-cd phone-app
-npm install
-npx cap add android   # first time only
-npm run sync          # builds web-app/dist-phone and syncs Android assets
-npm run android       # deploys to connected device / emulator
+# Build mobile web bundle and install debug APK onto a connected Android device:
+npm run build:phone
+cd phone-app/android
+./gradlew installDebug
+```
+
+Or use the workspace installer script from `/sync/projects/misli`:
+
+```bash
+python3 /sync/projects/misli/pamet-phone-install.py              # build + adb install
+python3 /sync/projects/misli/pamet-phone-install.py --build-only # build APK only
 ```

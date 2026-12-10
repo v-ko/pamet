@@ -1,5 +1,5 @@
 /**
- * Entry point for the Pamet Mobile (Capacitor / browser phone) app.
+ * Entry point for the Pamet Mobile (sivkit-webview Android / browser phone) app.
  */
 
 import React from "react";

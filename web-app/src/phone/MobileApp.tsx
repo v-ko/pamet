@@ -6,6 +6,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { observer } from "mobx-react-lite";
 import { runInAction } from "mobx";
 import type { Point2D } from "sivkit/primitives/Point2D";
+import { onBackButton, setCanGoBack } from "sivkit/platform/androidBridge";
 import { PhoneViewState } from "./phoneViewState";
 import { MobileSyncController } from "./mobileSync";
 import { MobileCanvasView } from "./components/MobileCanvasView";
@@ -33,6 +34,39 @@ export const MobileApp: React.FC = observer(() => {
     void sync.boot();
     return () => sync.dispose();
   }, [sync]);
+
+  // Wire Android system Back gesture / button via SivkitNav
+  const canGoBack = Boolean(
+    state.pairing &&
+      (state.activeSheet !== "none" ||
+        state.connectFromNoteId !== null ||
+        state.selectedNoteId !== null),
+  );
+
+  useEffect(() => {
+    void setCanGoBack(canGoBack)?.catch(() => {});
+  }, [canGoBack]);
+
+  useEffect(() => {
+    const handle = onBackButton(() => {
+      runInAction(() => {
+        if (state.activeSheet !== "none") {
+          state.activeSheet = "none";
+          state.editingNoteId = null;
+          setQuickCaptureTarget(null);
+          return;
+        }
+        if (state.connectFromNoteId) {
+          state.connectFromNoteId = null;
+          return;
+        }
+        if (state.selectedNoteId) {
+          state.selectedNoteId = null;
+        }
+      });
+    });
+    return () => handle?.remove();
+  }, [state]);
 
   // Keep bottom sheets above the mobile virtual keyboard on iOS/Android
   useEffect(() => {

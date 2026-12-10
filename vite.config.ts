@@ -43,7 +43,7 @@ export default defineConfig({
     // 'web' build → web-app/dist (served by the standalone web deployment)
     // 'desktop' build → server/pamet/desktop_app/_web_app_dist (inside Python wheel)
     // 'phone-link' build → server/pamet/desktop_app/_phone_link_dist (headless WebRTC relay)
-    // 'phone' build → web-app/dist-phone (wrapped by Capacitor Android in phone-app/)
+    // 'phone' build → web-app/dist-phone (bundled into Android app via phone-app/android/)
     outDir: modeOutDir,
     sourcemap: true,
     emptyOutDir: true,

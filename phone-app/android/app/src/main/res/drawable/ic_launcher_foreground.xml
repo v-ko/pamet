@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pamet spatial notes mark (RGB rectangles on black), centered in the 66x66 adaptive safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#00FF00"
+        android:pathData="M48,25 L84,25 L84,38 L48,38 Z" />
+    <path
+        android:fillColor="#FF0000"
+        android:pathData="M24,45 L59,45 L59,58 L24,58 Z" />
+    <path
+        android:fillColor="#0000FF"
+        android:pathData="M35,69 L71,69 L71,82 L35,82 Z" />
+</vector>

@@ -1,7 +1,5 @@
-<?xml version='1.0' encoding='utf-8'?>
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Pamet</string>
     <string name="title_activity_main">Pamet</string>
-    <string name="package_name">com.sivkit.pamet_phone</string>
-    <string name="custom_url_scheme">com.sivkit.pamet_phone</string>
 </resources>
