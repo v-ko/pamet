@@ -4,7 +4,9 @@ import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const sivkitSrc = path.resolve(__dirname, "../../sivkit/typescript/src");
+const sivkitSrc = fs.realpathSync(
+  path.resolve(__dirname, "../../sivkit/typescript/src"),
+);
 
 /** Resolves `sivkit/*` imports directly from the sibling TypeScript source tree. */
 const sivkitPlugin = {
@@ -31,6 +33,7 @@ await esbuild.build({
   platform: "node",
   target: "node20",
   format: "cjs",
+  mainFields: ["module", "main"],
   outfile: path.join(__dirname, "dist/extension.cjs"),
   sourcemap: true,
   external: ["vscode"],

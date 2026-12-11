@@ -1,5 +1,29 @@
-**
-!package.json
-!README.md
-!dist/**
-!skills/**
+# Strict root allowlist: host (esbuild) and webview (vite) are fully bundled into dist/.
+# Packaging uses vsce with dependencies: false (zero node_modules shipped).
+@(!(package.json|README.md|LICENSE|dist|skills))
+@(!(dist|skills))/**
+
+# Only compiled host bundle, Oniguruma WASM, and webview assets (no sourcemaps or .vsix).
+dist/!(extension.cjs|onig.wasm|webview)
+dist/!(webview)/**
+dist/webview/!(index.html|webview.js|webview.css|chunks|assets)
+dist/webview/!(chunks|assets)/**
+dist/webview/chunks/!(*.js)
+dist/webview/chunks/*/**
+
+# Only bundled skill instructions.
+skills/!(guided-review)
+skills/!(guided-review)/**
+skills/guided-review/!(SKILL.md)
+skills/guided-review/*/**
+
+# Defense-in-depth exclusions across all allowed trees.
+**/*.map
+**/*.vsix
+**/*.ts
+**/*.mts
+**/*.cts
+**/*.review.md
+**/*.review.snapshot.json*
+**/.*
+**/.*/**

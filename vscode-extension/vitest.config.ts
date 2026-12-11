@@ -1,9 +1,12 @@
+import fs from "node:fs";
 import path from "node:path";
 import { defineConfig } from "vitest/config";
 
 const rootDir = __dirname;
-const sivkitSrc = path.resolve(rootDir, "../../sivkit/typescript/src");
-const chatUiSrc = path.resolve(rootDir, "../../chat-ui/src");
+const sivkitSrc = fs.realpathSync(
+  path.resolve(rootDir, "../../sivkit/typescript/src"),
+);
+const chatUiSrc = fs.realpathSync(path.resolve(rootDir, "../../chat-ui/src"));
 
 export default defineConfig({
   resolve: {

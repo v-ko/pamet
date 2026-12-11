@@ -45,7 +45,9 @@
               "id": "opencode",
               "label": "OpenCode (ACP)",
               "command": "opencode",
-              "args": ["acp"]
+              "args": [
+                "acp"
+              ]
             },
             {
               "id": "vii-acp",
@@ -70,19 +72,33 @@
           "items": {
             "type": "object",
             "properties": {
-              "id": { "type": "string" },
-              "label": { "type": "string" },
-              "command": { "type": "string" },
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
               "args": {
                 "type": "array",
-                "items": { "type": "string" }
+                "items": {
+                  "type": "string"
+                }
               },
               "env": {
                 "type": "object",
-                "additionalProperties": { "type": "string" }
+                "additionalProperties": {
+                  "type": "string"
+                }
               }
             },
-            "required": ["id", "label", "command"]
+            "required": [
+              "id",
+              "label",
+              "command"
+            ]
           }
         },
         "pametReview.defaultAcpAgent": {
@@ -158,7 +174,9 @@
               "description": "Include exact replacement Markdown in returned suggestions. Default false."
             }
           },
-          "required": ["session"],
+          "required": [
+            "session"
+          ],
           "additionalProperties": false
         }
       },
@@ -204,7 +222,10 @@
                   },
                   "kind": {
                     "type": "string",
-                    "enum": ["layout", "edit"]
+                    "enum": [
+                      "layout",
+                      "edit"
+                    ]
                   },
                   "note": {
                     "type": "string",
@@ -212,47 +233,77 @@
                   },
                   "from": {
                     "oneOf": [
-                      { "type": "string" },
+                      {
+                        "type": "string"
+                      },
                       {
                         "type": "object",
-                        "properties": { "regex": { "type": "string" } },
-                        "required": ["regex"],
+                        "properties": {
+                          "regex": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "regex"
+                        ],
                         "additionalProperties": false
                       }
                     ]
                   },
                   "to": {
                     "oneOf": [
-                      { "type": "string" },
+                      {
+                        "type": "string"
+                      },
                       {
                         "type": "object",
-                        "properties": { "regex": { "type": "string" } },
-                        "required": ["regex"],
+                        "properties": {
+                          "regex": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "regex"
+                        ],
                         "additionalProperties": false
                       }
                     ]
                   },
                   "anchor": {
                     "oneOf": [
-                      { "type": "string" },
+                      {
+                        "type": "string"
+                      },
                       {
                         "type": "object",
-                        "properties": { "regex": { "type": "string" } },
-                        "required": ["regex"],
+                        "properties": {
+                          "regex": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "regex"
+                        ],
                         "additionalProperties": false
                       }
                     ]
                   },
                   "place": {
                     "type": "string",
-                    "enum": ["before", "after"]
+                    "enum": [
+                      "before",
+                      "after"
+                    ]
                   }
                 },
                 "additionalProperties": false
               }
             }
           },
-          "required": ["session", "suggestions"],
+          "required": [
+            "session",
+            "suggestions"
+          ],
           "additionalProperties": false
         }
       },
@@ -268,15 +319,27 @@
         "inputSchema": {
           "type": "object",
           "properties": {
-            "session": { "type": "string" },
+            "session": {
+              "type": "string"
+            },
             "ids": {
               "type": "array",
               "minItems": 1,
-              "items": { "type": "string", "minLength": 1 }
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
             },
-            "index": { "type": "integer", "minimum": 0 }
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            }
           },
-          "required": ["session", "ids", "index"],
+          "required": [
+            "session",
+            "ids",
+            "index"
+          ],
           "additionalProperties": false
         }
       },
@@ -292,13 +355,20 @@
         "inputSchema": {
           "type": "object",
           "properties": {
-            "session": { "type": "string" },
+            "session": {
+              "type": "string"
+            },
             "ids": {
               "type": "array",
-              "items": { "type": "string" }
+              "items": {
+                "type": "string"
+              }
             }
           },
-          "required": ["session", "ids"],
+          "required": [
+            "session",
+            "ids"
+          ],
           "additionalProperties": false
         }
       },
@@ -314,14 +384,23 @@
         "inputSchema": {
           "type": "object",
           "properties": {
-            "session": { "type": "string" },
+            "session": {
+              "type": "string"
+            },
             "ids": {
               "type": "array",
-              "items": { "type": "string", "minLength": 1 }
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
             },
-            "includeContent": { "type": "boolean" }
+            "includeContent": {
+              "type": "boolean"
+            }
           },
-          "required": ["session"],
+          "required": [
+            "session"
+          ],
           "additionalProperties": false
         }
       },
@@ -337,10 +416,17 @@
         "inputSchema": {
           "type": "object",
           "properties": {
-            "session": { "type": "string" },
-            "markdown": { "type": "string" }
+            "session": {
+              "type": "string"
+            },
+            "markdown": {
+              "type": "string"
+            }
           },
-          "required": ["session", "markdown"],
+          "required": [
+            "session",
+            "markdown"
+          ],
           "additionalProperties": false
         }
       },
@@ -356,9 +442,13 @@
         "inputSchema": {
           "type": "object",
           "properties": {
-            "session": { "type": "string" }
+            "session": {
+              "type": "string"
+            }
           },
-          "required": ["session"],
+          "required": [
+            "session"
+          ],
           "additionalProperties": false
         }
       },
@@ -374,24 +464,37 @@
         "inputSchema": {
           "type": "object",
           "properties": {
-            "session": { "type": "string" },
+            "session": {
+              "type": "string"
+            },
             "files": {
               "type": "array",
               "items": {
                 "type": "object",
                 "properties": {
-                  "file": { "type": "string" },
+                  "file": {
+                    "type": "string"
+                  },
                   "ranges": {
                     "type": "array",
-                    "items": { "type": "string" }
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 },
-                "required": ["file"]
+                "required": [
+                  "file"
+                ]
               }
             },
-            "block": { "type": "string" }
+            "block": {
+              "type": "string"
+            }
           },
-          "required": ["session", "files"],
+          "required": [
+            "session",
+            "files"
+          ],
           "additionalProperties": false
         }
       }
@@ -446,13 +549,17 @@
     }
   },
   "scripts": {
+    "clean": "node scripts/clean.cjs",
     "build": "npm run build:host && npm run build:webview",
     "build:host": "node esbuild.host.mjs",
     "build:webview": "vite build --config vite.config.webview.ts",
     "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.webview.json --noEmit",
+    "package": "node scripts/package.cjs",
+    "smoke": "npm run package && node scripts/smoke.cjs",
     "test": "vitest run",
     "test:watch": "vitest",
-    "vscode:prepublish": "npm run build"
+    "verify": "npm run check && npm test && npm run smoke",
+    "vscode:prepublish": "npm run clean && npm run build"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.14.0",
@@ -475,6 +582,7 @@
     "@types/react-dom": "^18.3.6",
     "@types/vscode": "^1.95.0",
     "@vitejs/plugin-react": "^4.4.1",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.25.4",
     "jsdom": "^26.1.0",
     "typescript": "^5.8.3",

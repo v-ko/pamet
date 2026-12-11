@@ -1,10 +1,13 @@
+import fs from "node:fs";
 import path from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
 const rootDir = __dirname;
-const sivkitSrc = path.resolve(rootDir, "../../sivkit/typescript/src");
-const chatUiSrc = path.resolve(rootDir, "../../chat-ui/src");
+const sivkitSrc = fs.realpathSync(
+  path.resolve(rootDir, "../../sivkit/typescript/src"),
+);
+const chatUiSrc = fs.realpathSync(path.resolve(rootDir, "../../chat-ui/src"));
 const pametWebSrc = path.resolve(rootDir, "../web-app/src");
 
 export default defineConfig({

@@ -33,6 +33,9 @@ export const Toolbar: React.FC<ToolbarProps> = observer(
       session.data.acp_status === "connecting";
 
     const agentLabel = (() => {
+      if (session.data.acp_status === "connecting") {
+        return `${session.data.acp_agent_label ?? "ACP"} connecting…`;
+      }
       switch (session.data.agent_state) {
         case "acp-running":
           return `${session.data.acp_agent_label ?? "ACP"} working`;
@@ -48,6 +51,7 @@ export const Toolbar: React.FC<ToolbarProps> = observer(
     })();
 
     const agentTone = (() => {
+      if (session.data.acp_status === "connecting") return "working";
       switch (session.data.agent_state) {
         case "acp-running":
         case "working":

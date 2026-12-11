@@ -39,8 +39,12 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
     const pendingPermissions = replica.pendingPermissions;
     const pendingRequest = session?.pendingRequest ?? null;
     const isAcpRunning = session?.data.acp_status === "running";
+    const isAcpConnecting = session?.data.acp_status === "connecting";
     const isBusy =
-      isAcpRunning || Boolean(pendingRequest) || local.isBusy("sendPrompt");
+      isAcpRunning ||
+      isAcpConnecting ||
+      Boolean(pendingRequest) ||
+      local.isBusy("sendPrompt");
 
     const chatMessages = useMemo(
       () => messages.map((m) => m.asChatMessage),

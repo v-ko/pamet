@@ -884,6 +884,9 @@ export class SessionController {
       await this.declineSuggestions(request.declined);
     }
 
+    if (this.acpSession && this.acpStatus === "connecting") {
+      throw new Error("ACP agent is still connecting. Wait a moment and try again.");
+    }
     if (this.acpSession && this.acpStatus === "ready") {
       await this.pushPromptToAcp(request);
       return;
@@ -1855,7 +1858,7 @@ export class SessionController {
   private recomputeAgentState(): void {
     if (this.acpStatus === "running") {
       this.setAgentState("acp-running");
-    } else if (this.acpStatus === "ready" || this.acpStatus === "connecting") {
+    } else if (this.acpStatus === "ready") {
       this.setAgentState("acp-idle");
     } else if (this.waiters.size > 0) {
       this.setAgentState("listening");

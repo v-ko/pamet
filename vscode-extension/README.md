@@ -28,7 +28,10 @@ Designed to generalize from Markdown today to Pamet Canvases and Spreadsheets la
 
 ```bash
 npm install
-npm run check   # TypeScript strict check (host + webview)
-npm run build   # Bundle host (dist/extension.cjs) + webview (dist/webview/)
-npm test        # Vitest unit & integration test suite
+npm run check    # TypeScript strict check (host + webview)
+npm run build    # Bundle host (dist/extension.cjs) + webview (dist/webview/)
+npm test         # Vitest unit, integration, and VSIX allowlist test suite
+npm run package  # Clean build + package dist/pamet-guided-review-<ver>.vsix
+npm run smoke    # Package VSIX and run full disposable desktop VS Code smoke test
+npm run verify   # Run check + test + smoke end-to-end
 ```
