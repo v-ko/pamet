@@ -1,0 +1,229 @@
+// @vitest-environment jsdom
+import React from "react";
+import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { AnchorRegistry } from "@shared/view-bridge/AnchorRegistry";
+import { ReviewReplicaStore } from "@webview/store/ReviewReplicaStore";
+import { LocalReviewViewState } from "@webview/store/LocalReviewViewState";
+import type { HostClient } from "@webview/store/HostClient";
+import { App } from "@webview/components/App";
+import { compileSuggestion } from "@shared/model/suggestions";
+import { DOCUMENT_ENTITY_ID, fnv1a64Hex } from "@shared/model/delta";
+
+describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards + Chat)", () => {
+  it("renders replicated session, toggles delta inspector, handles decline/restore, and exposes the 2D split dot", () => {
+    const replica = new ReviewReplicaStore();
+    const local = new LocalReviewViewState({
+      documentWidthPct: 60,
+      chatHeightPx: 220,
+      chatCollapsed: false,
+      chatMode: "chat",
+    });
+    const registry = new AnchorRegistry();
+    const callSpy = vi.fn().mockResolvedValue({ ok: true });
+    const fakeHost = {
+      call: callSpy,
+      loadUiState: () => ({}),
+      saveUiState: vi.fn(),
+      onStoreMessages: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as HostClient;
+
+    const docSource = "# Architecture\n\nOriginal architecture paragraph.\n";
+    const compiled = compileSuggestion(docSource, {
+      operation: "replace",
+      kind: "edit",
+      from: "Original architecture paragraph.",
+      to: "Original architecture paragraph.",
+      replacement: "Declarative SivKit architecture paragraph.",
+      note: "Reflect SivKit rewrite",
+    });
+
+    replica.applySnapshot({
+      type: "store.snapshot",
+      session: "arch",
+      seq: 1,
+      entities: [
+        {
+          typeName: "ReviewSession",
+          data: {
+            id: "session:arch",
+            parent_id: "",
+            type_name: "ReviewSession",
+            session_name: "arch",
+            document_uri: "/workspace/arch.md",
+            document_name: "arch.md",
+            next_suggestion_number: 2,
+            pinned: false,
+            agent_state: "acp-idle",
+            agent_since: Date.now(),
+            acp_agent_id: "opencode",
+            acp_agent_label: "OpenCode (ACP)",
+            acp_session_id: "sess-1",
+            acp_status: "ready",
+            acp_error: null,
+            acp_presets_json: JSON.stringify([
+              { id: "opencode", label: "OpenCode (ACP)", command: "opencode", args: ["acp"], available: true },
+            ]),
+            pending_request_json: null,
+            delivered_request_id: null,
+            can_undo: false,
+            can_redo: false,
+            undo_label: null,
+            redo_label: null,
+          },
+        },
+        {
+          typeName: "DocumentResource",
+          data: {
+            id: DOCUMENT_ENTITY_ID,
+            parent_id: "arch",
+            type_name: "DocumentResource",
+            uri: "/workspace/arch.md",
+            source: docSource,
+            content_hash: fnv1a64Hex(docSource),
+            revision: 1,
+            dirty: false,
+            local_assets_json: JSON.stringify({ images: {}, embeds: {} }),
+          },
+        },
+        {
+          typeName: "Suggestion",
+          data: {
+            id: "sugg:s1",
+            parent_id: "session:arch",
+            type_name: "Suggestion",
+            suggestion_id: "s1",
+            target_kind: "markdown",
+            operation: "replace",
+            kind: "edit",
+            rank: 1,
+            note: "Reflect SivKit rewrite",
+            spec_json: JSON.stringify({
+              operation: "replace",
+              kind: "edit",
+              from: "Original architecture paragraph.",
+              to: "Original architecture paragraph.",
+              replacement: "Declarative SivKit architecture paragraph.",
+              note: "Reflect SivKit rewrite",
+            }),
+            delta_json: JSON.stringify(compiled.delta),
+            resolved_json: JSON.stringify(compiled.meta),
+            created_at: new Date().toISOString(),
+          },
+        },
+        {
+          typeName: "ChatMessage",
+          data: {
+            id: "msg-1",
+            parent_id: "arch",
+            type_name: "ChatMessage",
+            role: "assistant",
+            source: "acp",
+            revision: "rev-1",
+            rank: 1,
+            parts_json: JSON.stringify([
+              { type: "text", text: "Ready to review **arch.md**." },
+            ]),
+            status: "complete",
+            created_at: new Date().toISOString(),
+          },
+        },
+      ],
+    });
+
+    render(
+      <App
+        replica={replica}
+        local={local}
+        host={fakeHost}
+        anchorRegistry={registry}
+      />,
+    );
+
+    // Document renders declaratively and 2D split intersection dot is mounted
+    expect(screen.getByText("Architecture")).toBeTruthy();
+    const splitDot = screen.getByLabelText(
+      "Resize document width and chat height simultaneously",
+    );
+    expect(splitDot).toBeTruthy();
+    fireEvent.keyDown(splitDot, { key: "ArrowRight" });
+    expect(local.documentWidthPct).toBe(62);
+
+    // Suggestion card renders with note and inspectable reversible delta (Δ)
+    expect(screen.getByText("Reflect SivKit rewrite")).toBeTruthy();
+    fireEvent.click(screen.getByTitle(/Inspect compiled reversible/i));
+    expect(screen.getByText("__doc__@text_edit")).toBeTruthy();
+
+    // Decline hides card into a restorable pill; clicking × restores the card
+    fireEvent.click(screen.getByRole("button", { name: "Decline" }));
+    expect(screen.getByText("OK")).toBeTruthy();
+    expect(screen.getByText("s1 declined")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Restore s1"));
+    expect(screen.getByText("Reflect SivKit rewrite")).toBeTruthy();
+
+    // Accept dispatches RPC to host with exact content hash
+    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    expect(callSpy).toHaveBeenCalledWith({
+      command: "acceptSuggestion",
+      id: "s1",
+      baseHash: fnv1a64Hex(docSource),
+    });
+
+    // Updating a decorated Markdown paragraph must NEVER crash React reconciliation!
+    const updatedSource = "# Architecture\n\nDeclarative SivKit architecture paragraph.\n";
+    act(() => {
+      replica.applySnapshot({
+        type: "store.snapshot",
+        session: "arch",
+        seq: 2,
+        entities: [
+          {
+            typeName: "ReviewSession",
+            data: {
+              id: "session:arch",
+              parent_id: "",
+              type_name: "ReviewSession",
+              session_name: "arch",
+              document_uri: "/workspace/arch.md",
+              document_name: "arch.md",
+              next_suggestion_number: 2,
+              pinned: false,
+              agent_state: "acp-idle",
+              agent_since: Date.now(),
+              acp_agent_id: "opencode",
+              acp_agent_label: "OpenCode (ACP)",
+              acp_session_id: "sess-1",
+              acp_status: "ready",
+              acp_error: null,
+              acp_presets_json: "[]",
+              pending_request_json: null,
+              delivered_request_id: null,
+              can_undo: true,
+              can_redo: false,
+              undo_label: "Reflect SivKit rewrite",
+              redo_label: null,
+            },
+          },
+          {
+            typeName: "DocumentResource",
+            data: {
+              id: DOCUMENT_ENTITY_ID,
+              parent_id: "session:arch",
+              type_name: "DocumentResource",
+              uri: "/workspace/arch.md",
+              source: updatedSource,
+              content_hash: fnv1a64Hex(updatedSource),
+              revision: 2,
+              dirty: false,
+              local_assets_json: JSON.stringify({ images: {}, embeds: {} }),
+            },
+          },
+        ],
+      });
+    });
+    expect(
+      screen.getByText("Declarative SivKit architecture paragraph."),
+    ).toBeTruthy();
+  });
+});

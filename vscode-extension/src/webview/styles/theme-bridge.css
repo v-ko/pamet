@@ -1,0 +1,80 @@
+/**
+ * Pamet <-> VS Code Theme Token Bridge.
+ *
+ * Reuses Pamet's spacing, typography, radius, transition, and elevation scale
+ * while binding colors cleanly onto VS Code's active theme variables (with
+ * Pamet's clean light/dark fallbacks).
+ */
+
+:root {
+  /* Pamet scale tokens */
+  --pr-space-0: 0.25rem;
+  --pr-space-1: 0.5rem;
+  --pr-space-2: 1rem;
+  --pr-space-3: 1.5rem;
+  --pr-radius-xs: 4px;
+  --pr-radius-sm: 8px;
+  --pr-radius-md: 12px;
+  --pr-transition-fast: 140ms ease;
+
+  /* Chrome & surfaces bridged to VS Code theme */
+  --pr-bg: var(--vscode-editor-background, #18181b);
+  --pr-surface: var(--vscode-sideBar-background, #202024);
+  --pr-surface-elevated: var(--vscode-editorWidget-background, #26262b);
+  --pr-surface-subtle: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05));
+  --pr-fg: var(--vscode-editor-foreground, #e4e4e0);
+  --pr-fg-muted: var(--vscode-descriptionForeground, #a0a09a);
+  --pr-border: var(--vscode-panel-border, rgba(128, 128, 128, 0.26));
+  --pr-border-strong: var(--vscode-focusBorder, #6eaaff);
+
+  --pr-accent: var(--vscode-focusBorder, #6eaaff);
+  --pr-accent-bg: var(--vscode-button-background, #0066cc);
+  --pr-accent-fg: var(--vscode-button-foreground, #ffffff);
+  --pr-accent-hover: var(--vscode-button-hoverBackground, #1a7ae0);
+
+  --pr-success: #4ec970;
+  --pr-success-bg: rgba(78, 201, 112, 0.14);
+  --pr-danger: #f28b82;
+  --pr-danger-bg: rgba(242, 139, 130, 0.14);
+  --pr-move: #b88cff;
+  --pr-move-bg: rgba(184, 140, 255, 0.14);
+  --pr-warn: #f0b44c;
+  --pr-warn-bg: rgba(240, 180, 76, 0.14);
+
+  --pr-font-sans: var(--vscode-font-family, "Open Sans", system-ui, sans-serif);
+  --pr-font-mono: var(--vscode-editor-font-family, ui-monospace, monospace);
+  --pr-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.18);
+  --pr-shadow-md: 0 6px 18px rgba(0, 0, 0, 0.28);
+
+  /* 8-hue layout-preservation match palette (dark default) */
+  --pr-c0-bg: rgba(96, 165, 250, 0.22); --pr-c0-ul: #60a5fa;
+  --pr-c1-bg: rgba(52, 211, 153, 0.22); --pr-c1-ul: #34d399;
+  --pr-c2-bg: rgba(251, 191, 36, 0.22); --pr-c2-ul: #fbbf24;
+  --pr-c3-bg: rgba(244, 114, 182, 0.22); --pr-c3-ul: #f472b6;
+  --pr-c4-bg: rgba(167, 139, 250, 0.22); --pr-c4-ul: #a78bfa;
+  --pr-c5-bg: rgba(34, 211, 238, 0.22); --pr-c5-ul: #22d3ee;
+  --pr-c6-bg: rgba(251, 146, 60, 0.22); --pr-c6-ul: #fb923c;
+  --pr-c7-bg: rgba(163, 230, 53, 0.22); --pr-c7-ul: #a3e635;
+}
+
+body.vscode-light {
+  --pr-success: #16803c;
+  --pr-success-bg: rgba(22, 128, 60, 0.12);
+  --pr-danger: #c62828;
+  --pr-danger-bg: rgba(198, 40, 40, 0.11);
+  --pr-move: #6d28d9;
+  --pr-move-bg: rgba(109, 40, 217, 0.11);
+  --pr-warn: #a16207;
+  --pr-warn-bg: rgba(161, 98, 7, 0.11);
+  --pr-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.08);
+  --pr-shadow-md: 0 6px 18px rgba(0, 0, 0, 0.12);
+
+  --pr-c0-bg: rgba(37, 99, 235, 0.16); --pr-c0-ul: #2563eb;
+  --pr-c1-bg: rgba(5, 150, 105, 0.16); --pr-c1-ul: #059669;
+  --pr-c2-bg: rgba(217, 119, 6, 0.16); --pr-c2-ul: #d97706;
+  --pr-c3-bg: rgba(219, 39, 119, 0.16); --pr-c3-ul: #db2777;
+  --pr-c4-bg: rgba(124, 58, 237, 0.16); --pr-c4-ul: #7c3aed;
+  --pr-c5-bg: rgba(8, 145, 178, 0.16); --pr-c5-ul: #0891b2;
+  --pr-c6-bg: rgba(234, 88, 12, 0.16); --pr-c6-ul: #ea580c;
+  --pr-c7-bg: rgba(101, 163, 13, 0.16); --pr-c7-ul: #65a30d;
+}

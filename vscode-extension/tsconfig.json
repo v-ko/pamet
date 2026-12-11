@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "WebWorker"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "experimentalDecorators": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "baseUrl": ".",
+    "paths": {
+      "react": ["./node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime.d.ts"],
+      "marked": ["./node_modules/marked"],
+      "mobx": ["./node_modules/mobx"],
+      "sivkit/*": ["../../sivkit/typescript/src/*"],
+      "@misli/chat-ui": ["../../chat-ui/src/index.ts"],
+      "@misli/chat-ui/*": ["../../chat-ui/src/*"],
+      "@shared/*": ["./src/shared/*"],
+      "@host/*": ["./src/host/*"],
+      "@webview/*": ["./src/webview/*"]
+    }
+  },
+  "include": ["src/shared/**/*", "src/host/**/*", "test/**/*"]
+}

@@ -1,0 +1,326 @@
+/**
+ * Dual-mode Chat & Comment Pane.
+ *
+ * - **Chat mode:** Full streaming `@misli/chat-ui` `<ChatThread>` (for native ACP
+ *   agents with streaming markdown, collapsible reasoning, tool calls, and
+ *   interactive ACP Permission approval cards!).
+ * - **Last Reply mode:** Compact Guided-Review-style speech bubble showing only
+ *   the latest agent reply/comment.
+ * - **Bottom Composer:** Selection quote chip, locally declined suggestion pills
+ *   (click × to restore before sending), persistent draft prompt, and
+ *   Suggest/Send + Cancel controls.
+ */
+
+import React, { useEffect, useMemo, useRef } from "react";
+import { observer } from "mobx-react-lite";
+import { ChatThread } from "@misli/chat-ui";
+import type { ReviewReplicaStore } from "../store/ReviewReplicaStore";
+import type { LocalReviewViewState } from "../store/LocalReviewViewState";
+import type { HostClient } from "../store/HostClient";
+import {
+  reviewActions,
+  runHostProcedure,
+  sendPromptProcedure,
+} from "../store/actions";
+import { renderMarkdownToReact } from "./markdownAst";
+
+export interface ChatPaneProps {
+  replica: ReviewReplicaStore;
+  local: LocalReviewViewState;
+  host: HostClient;
+}
+
+export const ChatPane: React.FC<ChatPaneProps> = observer(
+  ({ replica, local, host }) => {
+    const replyRef = useRef<HTMLDivElement | null>(null);
+    const session = replica.session;
+    const messages = replica.orderedMessages;
+    const latestAssistant = replica.latestAssistantMessage;
+    const pendingPermissions = replica.pendingPermissions;
+    const pendingRequest = session?.pendingRequest ?? null;
+    const isAcpRunning = session?.data.acp_status === "running";
+    const isBusy =
+      isAcpRunning || Boolean(pendingRequest) || local.isBusy("sendPrompt");
+
+    const chatMessages = useMemo(
+      () => messages.map((m) => m.asChatMessage),
+      [messages],
+    );
+
+    const isDark =
+      typeof document !== "undefined" &&
+      (document.body.classList.contains("vscode-dark") ||
+        document.body.classList.contains("vscode-high-contrast"));
+
+    // Auto-expand when a new ACP permission prompt arrives
+    useEffect(() => {
+      if (pendingPermissions.length > 0 && local.chatCollapsed) {
+        reviewActions.setChatCollapsed(local, false);
+        reviewActions.setChatMode(local, "chat");
+      }
+    }, [pendingPermissions.length, local]);
+
+    // Publish SelectionQuote when user selects text inside the comment reply
+    useEffect(() => {
+      const onSelectionChange = () => {
+        const container = replyRef.current;
+        if (!container) return;
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+        const range = sel.getRangeAt(0);
+        if (!container.contains(range.commonAncestorContainer)) return;
+        const text = sel.toString().trim();
+        if (!text) return;
+        reviewActions.setSelectionQuote(local, {
+          text: text.slice(0, 1200),
+          source: "agent comment",
+          surfaceKind: "chat",
+        });
+      };
+      document.addEventListener("selectionchange", onSelectionChange);
+      return () =>
+        document.removeEventListener("selectionchange", onSelectionChange);
+    }, [local]);
+
+    const handleSend = () => {
+      void sendPromptProcedure(host, replica, local);
+    };
+
+    const handleCancel = () => {
+      void runHostProcedure(local, "cancelPrompt", () =>
+        host.call({ command: "cancelPrompt", id: pendingRequest?.id }),
+      );
+    };
+
+    const sendLabel = local.draftPrompt.trim() ? "Send" : "Suggest";
+
+    return (
+      <section className="pr-chat-pane" aria-label="Chat and feedback">
+        <div className="pr-chat-header">
+          <button
+            type="button"
+            className="pr-chat-toggle"
+            onClick={() => {
+              reviewActions.setChatCollapsed(local, !local.chatCollapsed);
+              host.saveUiState(local.toPersistedState(session?.data.session_name));
+            }}
+          >
+            <span className="pr-chevron">
+              {local.chatCollapsed ? "▸" : "▾"}
+            </span>
+            <span>Agent Chat</span>
+            {messages.length > 0 && (
+              <span className="pr-count-badge">{messages.length}</span>
+            )}
+          </button>
+
+          {!local.chatCollapsed && (
+            <div className="pr-chat-mode-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={local.chatMode === "chat"}
+                className={`pr-tab-btn${local.chatMode === "chat" ? " active" : ""}`}
+                onClick={() => {
+                  reviewActions.setChatMode(local, "chat");
+                  host.saveUiState(local.toPersistedState(session?.data.session_name));
+                }}
+              >
+                Thread
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={local.chatMode === "last-reply"}
+                className={`pr-tab-btn${local.chatMode === "last-reply" ? " active" : ""}`}
+                onClick={() => {
+                  reviewActions.setChatMode(local, "last-reply");
+                  host.saveUiState(local.toPersistedState(session?.data.session_name));
+                }}
+              >
+                Last reply
+              </button>
+            </div>
+          )}
+        </div>
+
+        {!local.chatCollapsed && (
+          <>
+            <div ref={replyRef} className="pr-chat-body">
+              {pendingPermissions.map((perm) => (
+                <div key={perm.data.id} className="pr-permission-card">
+                  <div className="pr-permission-title">
+                    Permission required: <strong>{perm.data.title}</strong>
+                  </div>
+                  <div className="pr-permission-actions">
+                    {perm.options.map((opt) => (
+                      <button
+                        key={opt.optionId}
+                        type="button"
+                        className={`pr-btn pr-btn-sm ${
+                          opt.kind.startsWith("allow")
+                            ? "pr-btn-primary"
+                            : "pr-btn-ghost"
+                        }`}
+                        onClick={() =>
+                          void host.call({
+                            command: "resolvePermission",
+                            requestId: perm.data.id,
+                            optionId: opt.optionId,
+                          })
+                        }
+                      >
+                        {opt.name}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="pr-btn pr-btn-ghost pr-btn-sm"
+                      onClick={() =>
+                        void host.call({
+                          command: "resolvePermission",
+                          requestId: perm.data.id,
+                          optionId: null,
+                        })
+                      }
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              {local.chatMode === "chat" ? (
+                chatMessages.length > 0 ? (
+                  <ChatThread
+                    messages={chatMessages}
+                    theme={isDark ? "dark" : "light"}
+                    autoScroll={true}
+                    isRunning={isAcpRunning}
+                    showComposer={false}
+                    canPrompt={false}
+                    canCancel={false}
+                  />
+                ) : (
+                  <div className="pr-chat-empty">
+                    Connect an ACP agent above to chat directly (zero polling),
+                    or send feedback to an external MCP agent.
+                  </div>
+                )
+              ) : latestAssistant ? (
+                <div className="pr-last-reply-bubble">
+                  {renderMarkdownToReact(latestAssistant.plainMarkdown, {
+                    onOpenLink: (href) =>
+                      void host.call({ command: "openLink", href }),
+                  })}
+                </div>
+              ) : (
+                <div className="pr-chat-empty">No agent reply yet.</div>
+              )}
+            </div>
+
+            <div className="pr-composer">
+              {(local.selectionQuote ||
+                local.selectedSuggestionId ||
+                local.declinedIds.length > 0) && (
+                <div className="pr-composer-context">
+                  {local.selectedSuggestionId && (
+                    <span className="pr-context-pill selected">
+                      Card {local.selectedSuggestionId}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          reviewActions.clearSelectedSuggestion(local)
+                        }
+                        aria-label="Clear selected card"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  )}
+
+                  {local.selectionQuote && (
+                    <span
+                      className="pr-context-pill quote"
+                      title={local.selectionQuote.text}
+                    >
+                      “{local.selectionQuote.text.slice(0, 48)}
+                      {local.selectionQuote.text.length > 48 ? "…" : ""}” (
+                      {local.selectionQuote.source})
+                      <button
+                        type="button"
+                        onClick={() =>
+                          reviewActions.setSelectionQuote(local, null)
+                        }
+                        aria-label="Clear selection quote"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  )}
+
+                  {local.declinedIds.map((id) => (
+                    <span key={id} className="pr-context-pill declined">
+                      {id} declined
+                      <button
+                        type="button"
+                        title={`Restore ${id}`}
+                        onClick={() => reviewActions.restoreDeclined(local, id)}
+                        aria-label={`Restore ${id}`}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="pr-composer-row">
+                <textarea
+                  className="pr-prompt-input"
+                  rows={2}
+                  value={local.draftPrompt}
+                  disabled={isBusy}
+                  placeholder={
+                    session?.data.acp_status === "ready"
+                      ? "Message ACP agent (Enter to send, Shift+Enter for newline)…"
+                      : "Ask for suggestions or send feedback (Enter to send)…"
+                  }
+                  onChange={(e) => {
+                    reviewActions.setDraftPrompt(local, e.target.value);
+                    host.saveUiState(local.toPersistedState(session?.data.session_name));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      if (!isBusy) handleSend();
+                    }
+                  }}
+                />
+                <div className="pr-composer-btns">
+                  {isBusy ? (
+                    <button
+                      type="button"
+                      className="pr-btn pr-btn-danger pr-btn-sm"
+                      onClick={handleCancel}
+                    >
+                      Cancel
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="pr-btn pr-btn-primary pr-btn-sm"
+                      onClick={handleSend}
+                    >
+                      {sendLabel}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+      </section>
+    );
+  },
+);

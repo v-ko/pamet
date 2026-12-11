@@ -1,0 +1,122 @@
+/**
+ * Typed async RPC & store-sync transport between the Webview and VS Code Extension Host.
+ */
+
+import type {
+  HostToWebviewMessage,
+  StoreDeltaMessage,
+  StoreSnapshotMessage,
+  WebviewCommandPayload,
+} from "@shared/model/protocol";
+
+export interface VsCodeApi {
+  postMessage(message: unknown): void;
+  getState<T = unknown>(): T | undefined;
+  setState<T = unknown>(state: T): void;
+}
+
+declare global {
+  function acquireVsCodeApi(): VsCodeApi;
+}
+
+export interface PersistedWebviewUiState {
+  session?: string;
+  documentWidthPct?: number;
+  chatHeightPx?: number;
+  chatCollapsed?: boolean;
+  chatMode?: "chat" | "last-reply";
+  draftPrompt?: string;
+}
+
+interface PendingCall {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+export class HostClient {
+  private readonly vscode: VsCodeApi | null;
+  private callSeq = 0;
+  private readonly pending = new Map<number, PendingCall>();
+  private snapshotHandler: ((msg: StoreSnapshotMessage) => void) | null = null;
+  private deltaHandler: ((msg: StoreDeltaMessage) => void) | null = null;
+
+  constructor() {
+    this.vscode =
+      typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;
+    if (typeof window !== "undefined") {
+      window.addEventListener("message", this.onMessage);
+    }
+  }
+
+  private readonly onMessage = (event: MessageEvent): void => {
+    const msg = event.data as HostToWebviewMessage | undefined;
+    if (!msg || typeof msg !== "object" || !("type" in msg)) return;
+
+    if (msg.type === "store.snapshot") {
+      this.snapshotHandler?.(msg);
+      return;
+    }
+    if (msg.type === "store.delta") {
+      this.deltaHandler?.(msg);
+      return;
+    }
+    if (msg.type === "reply") {
+      const pending = this.pending.get(msg.call);
+      if (!pending) return;
+      this.pending.delete(msg.call);
+      if (msg.ok) pending.resolve(msg.result);
+      else pending.reject(new Error(msg.error || "Host command failed."));
+    }
+  };
+
+  onStoreMessages(handlers: {
+    onSnapshot: (msg: StoreSnapshotMessage) => void;
+    onDelta: (msg: StoreDeltaMessage) => void;
+  }): void {
+    this.snapshotHandler = handlers.onSnapshot;
+    this.deltaHandler = handlers.onDelta;
+  }
+
+  call<T = unknown>(payload: WebviewCommandPayload): Promise<T> {
+    if (!this.vscode) {
+      return Promise.reject(new Error("VS Code webview API unavailable."));
+    }
+    const call = ++this.callSeq;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(call, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
+      this.vscode!.postMessage({ type: "command", call, payload });
+    });
+  }
+
+  loadUiState(): PersistedWebviewUiState {
+    try {
+      const state = this.vscode?.getState<PersistedWebviewUiState>();
+      if (state && typeof state === "object") return state;
+    } catch {
+      // ignore
+    }
+    return {};
+  }
+
+  saveUiState(patch: PersistedWebviewUiState): void {
+    try {
+      const current = this.loadUiState();
+      this.vscode?.setState({ ...current, ...patch });
+    } catch {
+      // ignore
+    }
+  }
+
+  dispose(): void {
+    if (typeof window !== "undefined") {
+      window.removeEventListener("message", this.onMessage);
+    }
+    for (const p of this.pending.values()) {
+      p.reject(new Error("HostClient disposed."));
+    }
+    this.pending.clear();
+  }
+}

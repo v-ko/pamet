@@ -1,0 +1,484 @@
+{
+  "name": "pamet-guided-review",
+  "displayName": "Pamet Guided Review",
+  "description": "Declarative Pamet-powered Guided Review for Markdown documents with SivKit delta suggestions, live Git diff staging, and native ACP agent chat.",
+  "version": "0.1.0",
+  "publisher": "misli-local",
+  "license": "GPL-3.0-only",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.cjs",
+  "activationEvents": [
+    "onStartupFinished",
+    "onWebviewPanel:pametReview.session"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "configuration": {
+      "title": "Pamet Guided Review",
+      "properties": {
+        "pametReview.syntaxHighlighting": {
+          "type": "boolean",
+          "default": true,
+          "description": "Highlight inline review-diff source blocks using installed VS Code TextMate grammars and the active theme."
+        },
+        "pametReview.mcpPort": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Localhost port for the Streamable HTTP MCP server (0 picks an ephemeral port automatically when ACP connects, or disables external fixed-port binding)."
+        },
+        "pametReview.acpAgents": {
+          "type": "array",
+          "default": [
+            {
+              "id": "opencode",
+              "label": "OpenCode (ACP)",
+              "command": "opencode",
+              "args": ["acp"]
+            },
+            {
+              "id": "vii-acp",
+              "label": "Vii Local (ACP)",
+              "command": "vii-acp",
+              "args": []
+            },
+            {
+              "id": "claude-code-acp",
+              "label": "Claude Code (ACP)",
+              "command": "claude-code-acp",
+              "args": []
+            },
+            {
+              "id": "codex-acp",
+              "label": "Codex (ACP)",
+              "command": "codex-acp",
+              "args": []
+            }
+          ],
+          "description": "Configured ACP-compliant agents available to connect directly to review sessions over stdio.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "label": { "type": "string" },
+              "command": { "type": "string" },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+              }
+            },
+            "required": ["id", "label", "command"]
+          }
+        },
+        "pametReview.defaultAcpAgent": {
+          "type": "string",
+          "default": "",
+          "description": "Default ACP agent id to auto-select when opening a review session (empty for manual selection)."
+        }
+      }
+    },
+    "chatSkills": [
+      {
+        "path": "./skills/guided-review/SKILL.md"
+      }
+    ],
+    "languageModelTools": [
+      {
+        "name": "guidedReview_listSessions",
+        "displayName": "List suggestion sessions",
+        "modelDescription": "List the suggestion sessions of this workspace: each session name, its document path, whether its view is open, and whether it is pinned. The other guidedReview tools take the session name directly.",
+        "userDescription": "List the suggestion sessions.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewSessions",
+        "icon": "$(list-unordered)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "guidedReview_openSession",
+        "displayName": "Open suggestion session",
+        "modelDescription": "Open a suggestion session for a Markdown document, or start one with a blank document without a path. Joins the existing session of the same document. Returns the session name that the other guidedReview tools take.",
+        "userDescription": "Open a suggestion session for a Markdown document, or a blank document.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewOpen",
+        "icon": "$(lightbulb)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Absolute path to a saved Markdown file. Omit it to start a suggestion session with a blank document."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "guidedReview_waitForFeedback",
+        "displayName": "Wait for suggestion session feedback",
+        "modelDescription": "Wait until the reader sends feedback in the suggestion session, or the timeout ends. On Send, flushes the session event stream (suggestion.accepted, suggestion.declined, anchor.ambiguous, anchor.broken, blocks.outdated, reader.request). Note: When running as an ACP agent inside Pamet Guided Review, feedback is pushed directly as your next prompt — you do NOT need to call waitForFeedback.",
+        "userDescription": "Wait for a request from the suggestion session.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewWait",
+        "icon": "$(watch)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": {
+              "type": "string",
+              "description": "Name of the suggestion session."
+            },
+            "timeoutSeconds": {
+              "type": "number",
+              "description": "1-600, default 60."
+            },
+            "includeContent": {
+              "type": "boolean",
+              "description": "Include exact replacement Markdown in returned suggestions. Default false."
+            }
+          },
+          "required": ["session"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "guidedReview_addSuggestions",
+        "displayName": "Add suggestions",
+        "modelDescription": "Add suggestions to a suggestion session at an optional 0-based index (default 0 / top), keeping their order. Anchors match literal Markdown text or a safe regex ({ regex }). Empty anchor targets the document start (place: 'before') or end (place: 'after'). Operations: replace (from/to + replacement), insert-block / insert-list-items / insert-table-rows (anchor + place + replacement), or move (from/to + anchor + place, no replacement). Suggestions compile to reversible SivKit text_edit deltas. Returns the new ids and any rejected items with problems.",
+        "userDescription": "Show suggestions in the suggestion session.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewAdd",
+        "icon": "$(add)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": {
+              "type": "string",
+              "description": "Name of the suggestion session."
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "0-based position in the suggestion list where the new suggestions are inserted. Defaults to 0 (top)."
+            },
+            "suggestions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "replacement": {
+                    "type": "string",
+                    "description": "Replacement Markdown (required for replace and insert-* operations; omitted for move)."
+                  },
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "replace",
+                      "insert-block",
+                      "insert-list-items",
+                      "insert-table-rows",
+                      "move"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": ["layout", "edit"]
+                  },
+                  "note": {
+                    "type": "string",
+                    "description": "Optional short rationale label shown on the suggestion card."
+                  },
+                  "from": {
+                    "oneOf": [
+                      { "type": "string" },
+                      {
+                        "type": "object",
+                        "properties": { "regex": { "type": "string" } },
+                        "required": ["regex"],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "to": {
+                    "oneOf": [
+                      { "type": "string" },
+                      {
+                        "type": "object",
+                        "properties": { "regex": { "type": "string" } },
+                        "required": ["regex"],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "anchor": {
+                    "oneOf": [
+                      { "type": "string" },
+                      {
+                        "type": "object",
+                        "properties": { "regex": { "type": "string" } },
+                        "required": ["regex"],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "place": {
+                    "type": "string",
+                    "enum": ["before", "after"]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["session", "suggestions"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "guidedReview_moveSuggestions",
+        "displayName": "Move suggestions",
+        "modelDescription": "Reorder suggestions in a suggestion session by moving the specified ids (in the given order) to a 0-based target index. Returns the new ordered list of suggestion ids.",
+        "userDescription": "Reorder suggestions in the suggestion session.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewMove",
+        "icon": "$(arrow-swap)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string" },
+            "ids": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "index": { "type": "integer", "minimum": 0 }
+          },
+          "required": ["session", "ids", "index"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "guidedReview_removeSuggestions",
+        "displayName": "Remove suggestions",
+        "modelDescription": "Remove suggestions from a suggestion session by id.",
+        "userDescription": "Remove suggestions from the suggestion session.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewRemove",
+        "icon": "$(remove)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          },
+          "required": ["session", "ids"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "guidedReview_listSuggestions",
+        "displayName": "List suggestions",
+        "modelDescription": "List suggestions in saved order with their anchors, kind, current problems and exact replacement Markdown.",
+        "userDescription": "List the suggestions in the suggestion session.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewList",
+        "icon": "$(list-flat)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string" },
+            "ids": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "includeContent": { "type": "boolean" }
+          },
+          "required": ["session"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "guidedReview_addComment",
+        "displayName": "Add a session comment",
+        "modelDescription": "Add a Markdown explanation or discussion comment to a suggestion session. Appends to the session chat stream and updates the latest comment revision.",
+        "userDescription": "Show a comment in the suggestion session's chat/comment panel.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewAddComment",
+        "icon": "$(comment)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string" },
+            "markdown": { "type": "string" }
+          },
+          "required": ["session", "markdown"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "guidedReview_readComment",
+        "displayName": "Read the latest session comment",
+        "modelDescription": "Recover the latest saved agent comment as {comment: {revision, markdown}}, or {comment: null} if none exists.",
+        "userDescription": "Read the latest saved session comment.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewReadComment",
+        "icon": "$(comment)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string" }
+          },
+          "required": ["session"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "guidedReview_captureCodeChanges",
+        "displayName": "Capture code changes",
+        "modelDescription": "Capture changed lines of files (HEAD against the working tree) as spans for a review-diff code block in the suggestion session document.",
+        "userDescription": "Capture changed lines for a code block in the suggestion session.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewCapture",
+        "icon": "$(diff)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string" },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "file": { "type": "string" },
+                  "ranges": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                  }
+                },
+                "required": ["file"]
+              }
+            },
+            "block": { "type": "string" }
+          },
+          "required": ["session", "files"],
+          "additionalProperties": false
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "pametReview.openSession",
+        "title": "Open in Guided Review",
+        "category": "Pamet Review",
+        "icon": "$(lightbulb)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pametReview.openExistingSession",
+        "title": "Open Existing Review Session",
+        "category": "Pamet Review",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pametReview.openPinnedSession",
+        "title": "Open Pinned Review Session",
+        "category": "Pamet Review",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pametReview.deleteSession",
+        "title": "Delete Review Sessions",
+        "category": "Pamet Review"
+      },
+      {
+        "command": "pametReview.connectAcpAgent",
+        "title": "Connect ACP Agent to Active Session",
+        "category": "Pamet Review",
+        "enablement": "isWorkspaceTrusted"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "pametReview.openSession",
+          "when": "resourceLangId == markdown && resourceScheme == file",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "pametReview.openSession",
+          "when": "resourceLangId == markdown && resourceScheme == file",
+          "group": "navigation"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "npm run build:host && npm run build:webview",
+    "build:host": "node esbuild.host.mjs",
+    "build:webview": "vite build --config vite.config.webview.ts",
+    "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.webview.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "vscode:prepublish": "npm run build"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.14.0",
+    "jsonc-parser": "^3.3.1",
+    "markdown-it": "^14.1.0",
+    "marked": "^16.0.0",
+    "mermaid": "^11.6.0",
+    "mobx": "^6.13.5",
+    "mobx-react-lite": "^4.1.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.3.2"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.0",
+    "@types/markdown-it": "^14.1.2",
+    "@types/node": "^22.15.0",
+    "@types/react": "^18.3.20",
+    "@types/react-dom": "^18.3.6",
+    "@types/vscode": "^1.95.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "esbuild": "^0.25.4",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.3"
+  }
+}
