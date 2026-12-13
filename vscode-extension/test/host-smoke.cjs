@@ -625,6 +625,27 @@ async function run() {
         ),
       "MCP listening state",
     );
+    // Select text in the document to produce a real selectionQuote pill (exercises structuredClone over MessagePort).
+    await wv.client.evaluate(
+      `(() => {
+        const heading = document.querySelector(".pr-doc-pane h1");
+        const range = document.createRange();
+        range.selectNodeContents(heading);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+      })()`,
+      wv.contextId,
+    );
+    await waitFor(
+      () =>
+        wv.client.evaluate(
+          `Boolean(document.querySelector(".pr-context-pill.quote"))`,
+          wv.contextId,
+        ),
+      "selection quote pill in ChatPane",
+    );
     await wv.client.evaluate(
       `(() => {
         const ta = document.querySelector(".pr-prompt-input");
@@ -643,6 +664,7 @@ async function run() {
     const reqEvent = feedback.events.find((e) => e.type === "reader.request");
     assert.ok(reqEvent, `Expected reader.request event in feedback: ${JSON.stringify(feedback.events)}`);
     assert.ok(reqEvent.text.includes("Looks solid, skip s3."));
+    assert.ok(reqEvent.selection?.text?.includes("Smoke Review"), `Expected selection quote in feedback: ${JSON.stringify(reqEvent)}`);
     assert.ok(
       feedback.events.some(
         (e) => e.type === "suggestion.declined" && e.suggestion?.id === s3Id,

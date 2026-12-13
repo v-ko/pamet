@@ -134,7 +134,13 @@ export async function sendPromptProcedure(
 ): Promise<void> {
   const id = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const text = local.draftPrompt.trim() || undefined;
-  const selection = local.selectionQuote ?? undefined;
+  const selection = local.selectionQuote
+    ? {
+        text: local.selectionQuote.text,
+        source: local.selectionQuote.source,
+        surfaceKind: local.selectionQuote.surfaceKind,
+      }
+    : undefined;
   const selectedSuggestionId = local.selectedSuggestionId ?? undefined;
   const declinedIds = local.declinedIds.length ? [...local.declinedIds] : undefined;
 

@@ -2,6 +2,7 @@
  * Typed async RPC & store-sync transport between the Webview and VS Code Extension Host.
  */
 
+import { toJS } from "mobx";
 import type {
   HostToWebviewMessage,
   StoreDeltaMessage,
@@ -82,12 +83,19 @@ export class HostClient {
       return Promise.reject(new Error("VS Code webview API unavailable."));
     }
     const call = ++this.callSeq;
+    // Strip any MobX observable proxies before MessagePort structured cloning.
+    const plainPayload = toJS(payload);
     return new Promise<T>((resolve, reject) => {
       this.pending.set(call, {
         resolve: resolve as (value: unknown) => void,
         reject,
       });
-      this.vscode!.postMessage({ type: "command", call, payload });
+      try {
+        this.vscode!.postMessage({ type: "command", call, payload: plainPayload });
+      } catch (err) {
+        this.pending.delete(call);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -104,7 +112,7 @@ export class HostClient {
   saveUiState(patch: PersistedWebviewUiState): void {
     try {
       const current = this.loadUiState();
-      this.vscode?.setState({ ...current, ...patch });
+      this.vscode?.setState(toJS({ ...current, ...patch }));
     } catch {
       // ignore
     }

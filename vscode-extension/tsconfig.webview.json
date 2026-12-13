@@ -16,6 +16,7 @@
     "paths": {
       "react": ["./node_modules/@types/react/index.d.ts"],
       "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime.d.ts"],
+      "katex": ["./node_modules/katex"],
       "marked": ["./node_modules/marked"],
       "mobx": ["./node_modules/mobx"],
       "sivkit/*": ["../../sivkit/typescript/src/*"],

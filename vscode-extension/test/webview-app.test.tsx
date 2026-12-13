@@ -5,13 +5,14 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { AnchorRegistry } from "@shared/view-bridge/AnchorRegistry";
 import { ReviewReplicaStore } from "@webview/store/ReviewReplicaStore";
 import { LocalReviewViewState } from "@webview/store/LocalReviewViewState";
-import type { HostClient } from "@webview/store/HostClient";
+import { HostClient } from "@webview/store/HostClient";
+import { reviewActions, sendPromptProcedure } from "@webview/store/actions";
 import { App } from "@webview/components/App";
 import { compileSuggestion } from "@shared/model/suggestions";
 import { DOCUMENT_ENTITY_ID, fnv1a64Hex } from "@shared/model/delta";
 
 describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards + Chat)", () => {
-  it("renders replicated session, toggles delta inspector, handles decline/restore, and exposes the 2D split dot", () => {
+  it("renders replicated session, toggles delta inspector, handles decline/restore, and exposes the 2D split dot", async () => {
     const replica = new ReviewReplicaStore();
     const local = new LocalReviewViewState({
       documentWidthPct: 60,
@@ -225,5 +226,41 @@ describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards 
     expect(
       screen.getByText("Declarative SivKit architecture paragraph."),
     ).toBeTruthy();
+
+    // Sending a prompt with a selectionQuote + declined IDs must pass structuredClone
+    // (MessagePort.postMessage throws DataCloneError if any MobX Proxy leaks through).
+    const posted: unknown[] = [];
+    const origAcquire = (globalThis as Record<string, unknown>).acquireVsCodeApi;
+    (globalThis as Record<string, unknown>).acquireVsCodeApi = () => ({
+      postMessage(msg: unknown) {
+        const cloned = structuredClone(msg) as { call: number };
+        posted.push(cloned);
+        queueMicrotask(() => {
+          window.dispatchEvent(
+            new MessageEvent("message", {
+              data: { type: "reply", call: cloned.call, ok: true, result: { ok: true } },
+            }),
+          );
+        });
+      },
+      getState: () => ({}),
+      setState(state: unknown) {
+        structuredClone(state);
+      },
+    });
+    try {
+      const realHost = new HostClient();
+      reviewActions.setDraftPrompt(local, "Tighten this section");
+      reviewActions.setSelectionQuote(local, {
+        text: "Declarative SivKit architecture",
+        source: "document",
+        surfaceKind: "markdown",
+      });
+      await sendPromptProcedure(realHost, replica, local);
+      expect(posted).toHaveLength(1);
+      realHost.dispose();
+    } finally {
+      (globalThis as Record<string, unknown>).acquireVsCodeApi = origAcquire;
+    }
   });
 });

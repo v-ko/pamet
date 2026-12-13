@@ -17,12 +17,12 @@ export class LocalReviewViewState {
   @observable chatMode: "chat" | "last-reply";
   @observable hoveredSuggestionId: string | null = null;
   @observable selectedSuggestionId: string | null = null;
-  @observable declinedIds: string[] = [];
-  @observable selectionQuote: SelectionQuote | null = null;
+  @observable.ref declinedIds: string[] = [];
+  @observable.ref selectionQuote: SelectionQuote | null = null;
   @observable draftPrompt: string;
-  @observable busyKeys = new Set<string>();
+  @observable.ref busyKeys = new Set<string>();
   @observable statusError: string | null = null;
-  @observable inspectedDeltaIds = new Set<string>();
+  @observable.ref inspectedDeltaIds = new Set<string>();
 
   constructor(initial: PersistedWebviewUiState = {}) {
     this.documentWidthPct = clamp(initial.documentWidthPct ?? 60, 20, 80);

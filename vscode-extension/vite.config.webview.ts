@@ -19,6 +19,7 @@ export default defineConfig({
       { find: /^sivkit\/(.*)$/, replacement: `${sivkitSrc}/$1` },
       { find: "@misli/chat-ui/styles.css", replacement: `${chatUiSrc}/styles.css` },
       { find: "@misli/chat-ui", replacement: `${chatUiSrc}/index.ts` },
+      { find: "katex", replacement: path.resolve(rootDir, "node_modules/katex") },
       { find: "marked", replacement: path.resolve(rootDir, "node_modules/marked") },
       { find: "mobx", replacement: path.resolve(rootDir, "node_modules/mobx") },
       { find: /^@pamet\/(.*)$/, replacement: `${pametWebSrc}/$1` },
