@@ -443,7 +443,12 @@ function renderBlockTokens(
             .filter(Boolean)
             .join(" ")
         : "";
-      const anchorAttr = cover ? { "data-anchor-key": cover.anchorKey } : {};
+      const anchorAttr = cover
+        ? {
+            "data-anchor-key": cover.anchorKey,
+            "data-suggestion-id": cover.suggestionId,
+          }
+        : {};
 
       let body: React.ReactNode;
       if (
@@ -562,7 +567,12 @@ function renderBlockTokens(
             .filter(Boolean)
             .join(" ")
         : undefined;
-      const anchorAttr = cover ? { "data-anchor-key": cover.anchorKey } : {};
+      const anchorAttr = cover
+        ? {
+            "data-anchor-key": cover.anchorKey,
+            "data-suggestion-id": cover.suggestionId,
+          }
+        : {};
 
       // Build declarative inline highlight cursor for this leaf block if it has highlights
       let blockHl: InlineHighlightCursor | undefined = inheritedHl;

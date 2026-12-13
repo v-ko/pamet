@@ -324,9 +324,12 @@ export class SessionController {
     changes.push(Change.create(this.buildDocumentEntity(this.lastAssets)));
 
     if (persisted?.chat?.length) {
+      const seenChatIds = new Set<string>();
       for (const msg of persisted.chat) {
         this.nextChatRank = Math.max(this.nextChatRank, msg.rank + 1);
         const id = msg.id.startsWith("chat:") ? msg.id : `chat:${msg.id}`;
+        if (seenChatIds.has(id)) continue;
+        seenChatIds.add(id);
         changes.push(
           Change.create(
             new ChatMessageEntity({
@@ -371,8 +374,11 @@ export class SessionController {
       ? diffTextEdits(this.documentSnapshot, this.documentText)
       : [];
 
+    const seenSuggestionIds = new Set<string>();
     rawSuggestions.forEach((raw, idx) => {
       const publicId = raw.id;
+      if (!publicId || seenSuggestionIds.has(publicId)) return;
+      seenSuggestionIds.add(publicId);
       const spec: StoredSuggestionSpec =
         "spec" in raw && raw.spec
           ? structuredClone(raw.spec)
@@ -990,7 +996,7 @@ export class SessionController {
         includeContent,
       });
 
-      this.setAgentState("listening");
+      this.recomputeAgentState();
       this.tryDeliverToWaiter();
     });
   }

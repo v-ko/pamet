@@ -9,7 +9,7 @@
  * - Publishes normalized `SelectionQuote` to `LocalReviewViewState` on text selection.
  */
 
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { observer } from "mobx-react-lite";
 import {
   classifyRectVisibility,
@@ -63,6 +63,7 @@ export const DocumentSurface: React.FC<DocumentSurfaceProps> = observer(
     const source = doc?.data.source ?? "";
     const localAssets = doc?.localAssets;
     const docDirty = Boolean(doc?.data.dirty);
+    const blockIdsKey = Array.from(replica.blocksById.keys()).sort().join(",");
 
     const renderedBlocks = useMemo(() => {
       if (!source.trim()) {
@@ -80,7 +81,6 @@ export const DocumentSurface: React.FC<DocumentSurfaceProps> = observer(
         localAssets,
         onOpenLink: handleOpenLink,
         docDecorations: decorations,
-        activeSuggestionId: activeGroupId,
         onHoverSuggestion: (id) => reviewActions.setHoveredSuggestion(local, id),
         onSelectSuggestion: (id) =>
           reviewActions.toggleSelectedSuggestion(local, id),
@@ -119,14 +119,28 @@ export const DocumentSurface: React.FC<DocumentSurfaceProps> = observer(
         },
       });
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [
-      source,
-      localAssets,
-      docDirty,
-      decorations,
-      activeGroupId,
-      replica.blocksById.size,
-    ]);
+    }, [source, localAssets, docDirty, decorations, blockIdsKey]);
+
+    // Toggle active suggestion classes in-place so hover/selection never
+    // re-parses the Markdown AST or destroys active text selections.
+    useLayoutEffect(() => {
+      const root = contentRef.current;
+      if (!root) return;
+      for (const el of root.querySelectorAll<HTMLElement>(".pr-covered")) {
+        el.classList.toggle(
+          "pr-covered-active",
+          Boolean(activeGroupId) && el.dataset.suggestionId === activeGroupId,
+        );
+      }
+      for (const el of root.querySelectorAll<HTMLElement>(
+        ".pr-site-badge, .pr-insert-marker, .pr-move-marker",
+      )) {
+        el.classList.toggle(
+          "active",
+          Boolean(activeGroupId) && el.dataset.suggestionId === activeGroupId,
+        );
+      }
+    }, [activeGroupId, renderedBlocks]);
 
     useEffect(() => {
       anchorRegistry.notifyLayoutChanged();

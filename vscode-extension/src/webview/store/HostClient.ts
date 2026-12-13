@@ -34,6 +34,17 @@ interface PendingCall {
   reject: (err: Error) => void;
 }
 
+/**
+ * Unwraps MobX proxies and strips any non-JSON values (functions, Symbols,
+ * class prototypes) so VS Code's MessagePort structured clone can never throw
+ * `DataCloneError`.
+ */
+function cloneForPostMessage<T>(value: T): T {
+  const unwrapped = toJS(value);
+  const serialized = JSON.stringify(unwrapped);
+  return serialized === undefined ? (undefined as T) : (JSON.parse(serialized) as T);
+}
+
 export class HostClient {
   private readonly vscode: VsCodeApi | null;
   private callSeq = 0;
@@ -83,8 +94,7 @@ export class HostClient {
       return Promise.reject(new Error("VS Code webview API unavailable."));
     }
     const call = ++this.callSeq;
-    // Strip any MobX observable proxies before MessagePort structured cloning.
-    const plainPayload = toJS(payload);
+    const plainPayload = cloneForPostMessage(payload);
     return new Promise<T>((resolve, reject) => {
       this.pending.set(call, {
         resolve: resolve as (value: unknown) => void,
@@ -112,7 +122,7 @@ export class HostClient {
   saveUiState(patch: PersistedWebviewUiState): void {
     try {
       const current = this.loadUiState();
-      this.vscode?.setState(toJS({ ...current, ...patch }));
+      this.vscode?.setState(cloneForPostMessage({ ...current, ...patch }));
     } catch {
       // ignore
     }

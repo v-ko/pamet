@@ -462,7 +462,7 @@ export class ReviewHost implements vscode.Disposable {
         name,
         this.storageRoot,
         canonicalPath,
-        this.createSessionHooks(),
+        this.createSessionHooks(name),
       );
       await controller.initialize();
       this.sessions.set(name, controller);
@@ -516,7 +516,7 @@ export class ReviewHost implements vscode.Disposable {
         name,
         this.storageRoot,
         docPath,
-        this.createSessionHooks(),
+        this.createSessionHooks(name),
       );
       await controller.initialize();
       this.sessions.set(name, controller);
@@ -561,7 +561,20 @@ export class ReviewHost implements vscode.Disposable {
     this.panels.delete(name);
   }
 
-  private safeAsWebviewUri(uri: vscode.Uri): string | null {
+  private safeAsWebviewUri(
+    uri: vscode.Uri,
+    preferredSessionName?: string,
+  ): string | null {
+    if (preferredSessionName) {
+      const preferred = this.panels.get(preferredSessionName);
+      if (preferred) {
+        try {
+          return preferred.webview.asWebviewUri(uri).toString();
+        } catch {
+          this.detachPanel(preferredSessionName, preferred);
+        }
+      }
+    }
     for (const [name, panel] of [...this.panels.entries()]) {
       try {
         return panel.webview.asWebviewUri(uri).toString();
@@ -1017,7 +1030,7 @@ export class ReviewHost implements vscode.Disposable {
     return undefined;
   }
 
-  private createSessionHooks(): SessionHostHooks {
+  private createSessionHooks(sessionName: string): SessionHostHooks {
     return {
       isDocumentDirty: (docPath) =>
         this.vscodeApi.workspace.textDocuments.some(
@@ -1032,7 +1045,10 @@ export class ReviewHost implements vscode.Disposable {
         try {
           const real = await fs.realpath(resolved);
           if (!(await this.isPathInWorkspace(real))) return null;
-          return this.safeAsWebviewUri(this.vscodeApi.Uri.file(real));
+          return this.safeAsWebviewUri(
+            this.vscodeApi.Uri.file(real),
+            sessionName,
+          );
         } catch {
           return null;
         }
@@ -1050,6 +1066,7 @@ export class ReviewHost implements vscode.Disposable {
         const content = await fs.readFile(real, "utf8");
         const rawBase = this.safeAsWebviewUri(
           this.vscodeApi.Uri.file(path.dirname(real)),
+          sessionName,
         );
         const baseUri = rawBase ? `${rawBase}/` : "";
         return { content, baseUri };

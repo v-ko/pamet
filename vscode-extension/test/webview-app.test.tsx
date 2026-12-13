@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
+import { isObservable, observable } from "mobx";
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { AnchorRegistry } from "@shared/view-bridge/AnchorRegistry";
@@ -142,8 +143,21 @@ describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards 
       />,
     );
 
+    // ProjectedViewState follows Pamet/SivKit convention: plain immutable data via observable.ref
+    expect(isObservable(replica.session!.data)).toBe(false);
+    expect(isObservable(replica.document!.data)).toBe(false);
+
     // Document renders declaratively and 2D split intersection dot is mounted
     expect(screen.getByText("Architecture")).toBeTruthy();
+    const coveredPara = document.querySelector<HTMLElement>(".pr-covered");
+    expect(coveredPara).toBeTruthy();
+    // Hovering a suggestion toggles active class in-place without rebuilding the Markdown DOM node
+    act(() => reviewActions.setHoveredSuggestion(local, "s1"));
+    expect(document.querySelector<HTMLElement>(".pr-covered")).toBe(coveredPara);
+    expect(coveredPara?.classList.contains("pr-covered-active")).toBe(true);
+    act(() => reviewActions.setHoveredSuggestion(local, null));
+    expect(coveredPara?.classList.contains("pr-covered-active")).toBe(false);
+
     const splitDot = screen.getByLabelText(
       "Resize document width and chat height simultaneously",
     );
@@ -251,13 +265,17 @@ describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards 
     try {
       const realHost = new HostClient();
       reviewActions.setDraftPrompt(local, "Tighten this section");
-      reviewActions.setSelectionQuote(local, {
+      // Even if a deep MobX observable object leaks into a payload or UI state,
+      // HostClient's JSON boundary strips proxies before postMessage / setState.
+      const proxyQuote = observable({
         text: "Declarative SivKit architecture",
         source: "document",
-        surfaceKind: "markdown",
+        surfaceKind: "markdown" as const,
       });
+      reviewActions.setSelectionQuote(local, proxyQuote);
       await sendPromptProcedure(realHost, replica, local);
       expect(posted).toHaveLength(1);
+      realHost.saveUiState(observable({ documentWidthPct: 62, chatCollapsed: false }));
       realHost.dispose();
     } finally {
       (globalThis as Record<string, unknown>).acquireVsCodeApi = origAcquire;

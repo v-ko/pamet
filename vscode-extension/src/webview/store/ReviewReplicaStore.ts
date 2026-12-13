@@ -74,16 +74,16 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
 // ---------------------------------------------------------------------------
 
 export class SessionViewState extends ProjectedViewState {
-  @observable data: ReviewSessionData;
+  @observable.ref data: ReviewSessionData;
 
   constructor(entity: ReviewSession) {
     super();
-    this.data = { ...entity._data };
+    this.data = entity.data();
     makeObservable(this);
   }
 
   update(entity: ReviewSession): void {
-    this.data = { ...entity._data };
+    this.data = entity.data();
   }
 
   @computed get acpPresets(): AcpAgentPreset[] {
@@ -99,16 +99,16 @@ export class SessionViewState extends ProjectedViewState {
 }
 
 export class DocumentViewState extends ProjectedViewState {
-  @observable data: DocumentResourceData;
+  @observable.ref data: DocumentResourceData;
 
   constructor(entity: DocumentResource) {
     super();
-    this.data = { ...entity._data };
+    this.data = entity.data();
     makeObservable(this);
   }
 
   update(entity: DocumentResource): void {
-    this.data = { ...entity._data };
+    this.data = entity.data();
   }
 
   @computed get localAssets(): LocalAssetMap {
@@ -120,16 +120,16 @@ export class DocumentViewState extends ProjectedViewState {
 }
 
 export class ReviewBlockViewState extends ProjectedViewState {
-  @observable data: ReviewBlockData;
+  @observable.ref data: ReviewBlockData;
 
   constructor(entity: ReviewBlock) {
     super();
-    this.data = { ...entity._data };
+    this.data = entity.data();
     makeObservable(this);
   }
 
   update(entity: ReviewBlock): void {
-    this.data = { ...entity._data };
+    this.data = entity.data();
   }
 
   @computed get problems(): string[] {
@@ -146,16 +146,16 @@ export class ReviewBlockViewState extends ProjectedViewState {
 }
 
 export class SuggestionViewState extends ProjectedViewState {
-  @observable data: SuggestionData;
+  @observable.ref data: SuggestionData;
 
   constructor(entity: Suggestion) {
     super();
-    this.data = { ...entity._data };
+    this.data = entity.data();
     makeObservable(this);
   }
 
   update(entity: Suggestion): void {
-    this.data = { ...entity._data };
+    this.data = entity.data();
   }
 
   @computed get spec(): StoredSuggestionSpec {
@@ -196,16 +196,16 @@ export class SuggestionViewState extends ProjectedViewState {
 }
 
 export class ChatMessageViewState extends ProjectedViewState {
-  @observable data: ChatMessageEntityData;
+  @observable.ref data: ChatMessageEntityData;
 
   constructor(entity: ChatMessageEntity) {
     super();
-    this.data = { ...entity._data };
+    this.data = entity.data();
     makeObservable(this);
   }
 
   update(entity: ChatMessageEntity): void {
-    this.data = { ...entity._data };
+    this.data = entity.data();
   }
 
   @computed get parts(): ChatPart[] {
@@ -231,16 +231,16 @@ export class ChatMessageViewState extends ProjectedViewState {
 }
 
 export class PermissionViewState extends ProjectedViewState {
-  @observable data: PermissionRequestData;
+  @observable.ref data: PermissionRequestData;
 
   constructor(entity: PermissionRequestEntity) {
     super();
-    this.data = { ...entity._data };
+    this.data = entity.data();
     makeObservable(this);
   }
 
   update(entity: PermissionRequestEntity): void {
-    this.data = { ...entity._data };
+    this.data = entity.data();
   }
 
   @computed get options(): PermissionOptionView[] {
@@ -260,12 +260,24 @@ export class ReviewReplicaStore {
   readonly store: InMemoryStore;
 
   @observable hydrated = false;
-  @observable session: SessionViewState | null = null;
-  @observable document: DocumentViewState | null = null;
-  @observable blocksById = new Map<string, ReviewBlockViewState>();
-  @observable suggestionsById = new Map<string, SuggestionViewState>();
-  @observable messagesById = new Map<string, ChatMessageViewState>();
-  @observable permissionsById = new Map<string, PermissionViewState>();
+  @observable.ref session: SessionViewState | null = null;
+  @observable.ref document: DocumentViewState | null = null;
+  readonly blocksById = observable.map<string, ReviewBlockViewState>(
+    undefined,
+    { deep: false },
+  );
+  readonly suggestionsById = observable.map<string, SuggestionViewState>(
+    undefined,
+    { deep: false },
+  );
+  readonly messagesById = observable.map<string, ChatMessageViewState>(
+    undefined,
+    { deep: false },
+  );
+  readonly permissionsById = observable.map<string, PermissionViewState>(
+    undefined,
+    { deep: false },
+  );
 
   private lastSeq = 0;
 
