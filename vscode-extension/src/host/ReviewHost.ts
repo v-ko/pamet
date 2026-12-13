@@ -112,6 +112,10 @@ export class ReviewHost implements vscode.Disposable {
     this.disposables.push(
       this.vscodeApi.window.registerWebviewPanelSerializer(VIEW_TYPE, {
         deserializeWebviewPanel: async (panel, state: unknown) => {
+          let panelDisposed = false;
+          const earlyDispose = panel.onDidDispose(() => {
+            panelDisposed = true;
+          });
           const sessionName =
             state &&
             typeof state === "object" &&
@@ -119,14 +123,40 @@ export class ReviewHost implements vscode.Disposable {
               ? ((state as Record<string, unknown>).session as string)
               : undefined;
           if (!sessionName) {
-            panel.dispose();
+            earlyDispose.dispose();
+            try {
+              panel.dispose();
+            } catch {
+              // already disposed
+            }
             return;
           }
           try {
             const controller = await this.getOrLoadSession(sessionName);
+            earlyDispose.dispose();
+            if (panelDisposed) return;
+            // If another live panel was already opened for this session while loading,
+            // dispose this duplicate deserialized panel instead of clobbering it.
+            const existing = this.panels.get(controller.name);
+            if (existing) {
+              try {
+                existing.reveal(undefined, false);
+                panel.dispose();
+                return;
+              } catch {
+                this.detachPanel(controller.name, existing);
+              }
+            }
             this.bindPanel(controller, panel);
           } catch {
-            panel.dispose();
+            earlyDispose.dispose();
+            if (!panelDisposed) {
+              try {
+                panel.dispose();
+              } catch {
+                // already disposed
+              }
+            }
           }
         },
       }),
@@ -186,7 +216,13 @@ export class ReviewHost implements vscode.Disposable {
     this.highlighter.dispose();
     for (const detacher of this.panelDetachers.values()) detacher();
     this.panelDetachers.clear();
-    for (const panel of this.panels.values()) panel.dispose();
+    for (const panel of this.panels.values()) {
+      try {
+        panel.dispose();
+      } catch {
+        // already disposed
+      }
+    }
     this.panels.clear();
     for (const session of this.sessions.values()) session.dispose();
     this.sessions.clear();
@@ -498,7 +534,11 @@ export class ReviewHost implements vscode.Disposable {
   private async deleteSession(name: string): Promise<void> {
     this.panelDetachers.get(name)?.();
     this.panelDetachers.delete(name);
-    this.panels.get(name)?.dispose();
+    try {
+      this.panels.get(name)?.dispose();
+    } catch {
+      // already disposed
+    }
     this.panels.delete(name);
     this.sessions.get(name)?.dispose();
     this.sessions.delete(name);
@@ -514,12 +554,36 @@ export class ReviewHost implements vscode.Disposable {
   // Webview Panel & RPC Handling
   // -------------------------------------------------------------------------
 
+  private detachPanel(name: string, panel?: vscode.WebviewPanel): void {
+    if (panel && this.panels.get(name) !== panel) return;
+    this.panelDetachers.get(name)?.();
+    this.panelDetachers.delete(name);
+    this.panels.delete(name);
+  }
+
+  private safeAsWebviewUri(uri: vscode.Uri): string | null {
+    for (const [name, panel] of [...this.panels.entries()]) {
+      try {
+        return panel.webview.asWebviewUri(uri).toString();
+      } catch {
+        // Panel was disposed without firing our cleanup yet — evict stale entry.
+        this.detachPanel(name, panel);
+      }
+    }
+    return null;
+  }
+
   private openPanelForSession(controller: SessionController): void {
     const existing = this.panels.get(controller.name);
     if (existing) {
-      existing.reveal(undefined, false);
-      this.activeSessionName = controller.name;
-      return;
+      try {
+        existing.reveal(undefined, false);
+        this.activeSessionName = controller.name;
+        return;
+      } catch {
+        // Panel was disposed — evict stale reference and recreate cleanly.
+        this.detachPanel(controller.name, existing);
+      }
     }
 
     const roots = [
@@ -549,56 +613,84 @@ export class ReviewHost implements vscode.Disposable {
     panel: vscode.WebviewPanel,
   ): void {
     const name = controller.name;
-    this.panels.set(name, panel);
-    this.activeSessionName = name;
-    panel.title = `Review: ${path.basename(controller.docPath)}`;
-    panel.webview.html = this.buildWebviewHtml(panel.webview, name);
+    let msgSub: vscode.Disposable | null = null;
+    let viewStateSub: vscode.Disposable | null = null;
+    let detach: (() => void) | null = null;
+    let disposed = false;
 
-    const transport = {
-      postMessage: (msg: HostToWebviewMessage) => panel.webview.postMessage(msg),
-    };
-    const detach = controller.attachWebview(transport);
-    this.panelDetachers.set(name, detach);
-    // Refresh local assets now that a webview panel exists to convert workspace URIs!
-    void controller.refreshLiveBlocks();
-
-    const msgSub = panel.webview.onDidReceiveMessage(async (raw: unknown) => {
-      if (!isWebviewCommandMessage(raw)) return;
-      const reply: CommandReplyMessage = {
-        type: "reply",
-        call: raw.call,
-        ok: true,
-      };
-      try {
-        reply.result = await this.handleWebviewCommand(
-          controller,
-          panel,
-          raw.payload,
-        );
-      } catch (err) {
-        reply.ok = false;
-        reply.error = err instanceof Error ? err.message : String(err);
-      }
-      try {
-        await panel.webview.postMessage(reply);
-      } catch {
-        // panel closed
-      }
-    });
-
-    const viewStateSub = panel.onDidChangeViewState(() => {
-      if (panel.active) this.activeSessionName = name;
-    });
-
-    panel.onDidDispose(() => {
-      msgSub.dispose();
-      viewStateSub.dispose();
-      this.panelDetachers.get(name)?.();
-      this.panelDetachers.delete(name);
+    const cleanup = () => {
+      if (disposed) return;
+      disposed = true;
+      msgSub?.dispose();
+      viewStateSub?.dispose();
+      detach?.();
       if (this.panels.get(name) === panel) {
+        this.panelDetachers.delete(name);
         this.panels.delete(name);
       }
-    });
+    };
+
+    try {
+      panel.onDidDispose(cleanup);
+      panel.title = `Review: ${path.basename(controller.docPath)}`;
+      panel.webview.html = this.buildWebviewHtml(panel.webview, name);
+
+      const transport = {
+        postMessage: (msg: HostToWebviewMessage) => {
+          if (disposed) return;
+          try {
+            return Promise.resolve(panel.webview.postMessage(msg)).catch(() => {
+              // panel closed
+            });
+          } catch {
+            cleanup();
+            return undefined;
+          }
+        },
+      };
+
+      // Clean up any previous panel registration for this session before replacing.
+      this.detachPanel(name);
+      this.panels.set(name, panel);
+      this.activeSessionName = name;
+      detach = controller.attachWebview(transport);
+      this.panelDetachers.set(name, detach);
+
+      msgSub = panel.webview.onDidReceiveMessage(async (raw: unknown) => {
+        if (disposed || !isWebviewCommandMessage(raw)) return;
+        const reply: CommandReplyMessage = {
+          type: "reply",
+          call: raw.call,
+          ok: true,
+        };
+        try {
+          reply.result = await this.handleWebviewCommand(
+            controller,
+            panel,
+            raw.payload,
+          );
+        } catch (err) {
+          reply.ok = false;
+          reply.error = err instanceof Error ? err.message : String(err);
+        }
+        if (disposed) return;
+        try {
+          await panel.webview.postMessage(reply);
+        } catch {
+          // panel closed
+        }
+      });
+
+      viewStateSub = panel.onDidChangeViewState(() => {
+        if (!disposed && panel.active) this.activeSessionName = name;
+      });
+
+      // Refresh local assets now that a live webview panel exists to convert workspace URIs!
+      void controller.refreshLiveBlocks();
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
   }
 
   private async handleWebviewCommand(
@@ -936,17 +1028,11 @@ export class ReviewHost implements vscode.Disposable {
         this.highlighter.highlightLines(file, text, wanted),
       symbolLocation: (diff, target) => this.resolveSymbolLocation(diff, target),
       resolveImageUri: async (docPath, src) => {
-        const panel = [...this.panels.values()].find(
-          (p) => p,
-        );
-        if (!panel) return null;
         const resolved = path.resolve(path.dirname(docPath), src);
         try {
           const real = await fs.realpath(resolved);
           if (!(await this.isPathInWorkspace(real))) return null;
-          return panel.webview
-            .asWebviewUri(this.vscodeApi.Uri.file(real))
-            .toString();
+          return this.safeAsWebviewUri(this.vscodeApi.Uri.file(real));
         } catch {
           return null;
         }
@@ -962,12 +1048,10 @@ export class ReviewHost implements vscode.Disposable {
           throw new Error("HTML embed must be a regular file <= 256 KiB.");
         }
         const content = await fs.readFile(real, "utf8");
-        const panel = [...this.panels.values()][0];
-        const baseUri = panel
-          ? panel.webview
-              .asWebviewUri(this.vscodeApi.Uri.file(path.dirname(real)))
-              .toString() + "/"
-          : "";
+        const rawBase = this.safeAsWebviewUri(
+          this.vscodeApi.Uri.file(path.dirname(real)),
+        );
+        const baseUri = rawBase ? `${rawBase}/` : "";
         return { content, baseUri };
       },
       ensureMcpUrlForAcp: async () => {

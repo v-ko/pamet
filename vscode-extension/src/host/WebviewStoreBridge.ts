@@ -40,7 +40,9 @@ export class WebviewStoreBridge {
       };
       for (const transport of this.transports) {
         try {
-          void transport.postMessage(msg);
+          Promise.resolve(transport.postMessage(msg)).catch(() => {
+            // Ignore disposed webview transport; cleaned up on dispose.
+          });
         } catch {
           // Ignore disposed webview transport; cleaned up on dispose.
         }
@@ -75,12 +77,20 @@ export class WebviewStoreBridge {
       entities,
     };
     if (transport) {
-      void transport.postMessage(msg);
+      try {
+        Promise.resolve(transport.postMessage(msg)).catch(() => {
+          // ignore disposed webview
+        });
+      } catch {
+        // ignore disposed webview
+      }
       return;
     }
     for (const t of this.transports) {
       try {
-        void t.postMessage(msg);
+        Promise.resolve(t.postMessage(msg)).catch(() => {
+          // ignore
+        });
       } catch {
         // ignore
       }
