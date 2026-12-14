@@ -1,35 +1,28 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AcpAgentPreset } from "@shared/model/types";
+import type { AcpAgentPreset, AcpTransportKind } from "@shared/model/types";
 
-export const DEFAULT_ACP_PRESETS: AcpAgentPreset[] = [
-  {
-    id: "opencode",
-    label: "OpenCode (ACP)",
-    command: "opencode",
-    args: ["acp"],
-  },
-  {
-    id: "vii-acp",
-    label: "Vii Local (ACP)",
-    command: "vii-acp",
-    args: [],
-  },
-  {
-    id: "claude-code-acp",
-    label: "Claude Code (ACP)",
-    command: "claude-code-acp",
-    args: [],
-  },
-  {
-    id: "codex-acp",
-    label: "Codex (ACP)",
-    command: "codex-acp",
-    args: [],
-  },
-];
+/**
+ * Default ACP endpoints are intentionally empty — users add whichever generic
+ * stdio (`copilot --acp`, etc.) or WS/HTTP ACP endpoints they actually use.
+ */
+export const DEFAULT_ACP_PRESETS: AcpAgentPreset[] = [];
 
-async function commandExists(command: string): Promise<boolean> {
+export function inferAcpTransport(preset: AcpAgentPreset): AcpTransportKind {
+  if (
+    preset.transport === "ws" ||
+    preset.transport === "http" ||
+    preset.transport === "stdio"
+  ) {
+    return preset.transport;
+  }
+  const url = preset.url?.trim() ?? "";
+  if (/^wss?:\/\//i.test(url)) return "ws";
+  if (/^https?:\/\//i.test(url)) return "http";
+  return "stdio";
+}
+
+async function commandExists(command: string | undefined): Promise<boolean> {
   if (!command) return false;
   if (path.isAbsolute(command)) {
     try {
@@ -55,12 +48,19 @@ async function commandExists(command: string): Promise<boolean> {
 export async function probeAcpPresets(
   configured: readonly AcpAgentPreset[],
 ): Promise<AcpAgentPreset[]> {
-  const list = configured.length ? configured : DEFAULT_ACP_PRESETS;
   return Promise.all(
-    list.map(async (preset) => ({
-      ...preset,
-      args: Array.isArray(preset.args) ? preset.args : [],
-      available: await commandExists(preset.command),
-    })),
+    configured.map(async (preset) => {
+      const transport = inferAcpTransport(preset);
+      const available =
+        transport === "stdio"
+          ? await commandExists(preset.command)
+          : Boolean(preset.url?.trim());
+      return {
+        ...preset,
+        transport,
+        args: Array.isArray(preset.args) ? preset.args : [],
+        available,
+      };
+    }),
   );
 }

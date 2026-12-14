@@ -21,18 +21,24 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { Readable, Writable } from "node:stream";
+import WebSocket from "ws";
 import * as acp from "@agentclientprotocol/sdk";
+import { createWebSocketStream } from "@agentclientprotocol/sdk/experimental/ws-client";
+import { createHttpStream } from "@agentclientprotocol/sdk/experimental/http-client";
 import type {
   AcpAgentPreset,
+  AcpSessionSummary,
   AcpStatus,
   PermissionOptionView,
   SessionEvent,
 } from "@shared/model/types";
 import { contained, MAX_TEXT_BYTES } from "../git";
+import { inferAcpTransport } from "./presets";
 
 export interface AcpStreamCallbacks {
   onStatusChange(status: AcpStatus, error?: string | null): void;
   onSessionReady(sessionId: string): void;
+  onUserTextChunk?(text: string): void;
   onAssistantTextChunk(text: string): void;
   onAssistantThoughtChunk(text: string): void;
   onToolCall(update: {
@@ -63,6 +69,8 @@ export interface AcpConnectOptions {
   mcpUrl?: string | null;
   reviewSessionName: string;
   documentPath: string;
+  /** Optional existing ACP sessionId to attach/resume via `session/load`. */
+  sessionId?: string;
   callbacks: AcpStreamCallbacks;
   /** Optional pre-built in-process AgentApp or custom Stream (used in tests). */
   customTarget?: acp.Stream | acp.AgentApp;
@@ -299,38 +307,60 @@ export class AcpClientSession {
             ? clientApp.connect(this.opts.customTarget)
             : clientApp.connect(this.opts.customTarget);
       } else {
-        const proc = spawn(this.opts.preset.command, this.opts.preset.args, {
-          cwd: realRoot,
-          stdio: ["pipe", "pipe", "pipe"],
-          env: {
-            ...process.env,
-            ...(this.opts.preset.env ?? {}),
-          },
-        });
-        this.proc = proc;
-        proc.stderr.on("data", (chunk: Buffer) => {
-          this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(
-            -2000,
-          );
-        });
-        proc.once("exit", (code, signal) => {
-          const detail =
-            this.stderrTail.trim() ||
-            `ACP agent exited (${code ?? signal ?? "unknown"})`;
-          this.terminateWithError(detail);
-        });
-        proc.once("error", (err) => {
-          this.terminateWithError(err.message);
-        });
+        const transport = inferAcpTransport(this.opts.preset);
+        if (transport === "ws") {
+          const url = this.opts.preset.url?.trim();
+          if (!url) throw new Error("ACP WebSocket endpoint requires a URL.");
+          const stream = createWebSocketStream(url, {
+            WebSocket: WebSocket as unknown as NonNullable<
+              Parameters<typeof createWebSocketStream>[1]
+            >["WebSocket"],
+            headers: this.opts.preset.headers,
+          });
+          conn = clientApp.connect(stream);
+        } else if (transport === "http") {
+          const url = this.opts.preset.url?.trim();
+          if (!url) throw new Error("ACP HTTP endpoint requires a URL.");
+          const stream = createHttpStream(url, {
+            headers: this.opts.preset.headers,
+          });
+          conn = clientApp.connect(stream);
+        } else {
+          const command = this.opts.preset.command?.trim();
+          if (!command) throw new Error("ACP stdio endpoint requires a command.");
+          const proc = spawn(command, this.opts.preset.args ?? [], {
+            cwd: realRoot,
+            stdio: ["pipe", "pipe", "pipe"],
+            env: {
+              ...process.env,
+              ...(this.opts.preset.env ?? {}),
+            },
+          });
+          this.proc = proc;
+          proc.stderr.on("data", (chunk: Buffer) => {
+            this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(
+              -2000,
+            );
+          });
+          proc.once("exit", (code, signal) => {
+            const detail =
+              this.stderrTail.trim() ||
+              `ACP agent exited (${code ?? signal ?? "unknown"})`;
+            this.terminateWithError(detail);
+          });
+          proc.once("error", (err) => {
+            this.terminateWithError(err.message);
+          });
 
-        const writable = Writable.toWeb(
-          proc.stdin,
-        ) as WritableStream<Uint8Array>;
-        const readable = Readable.toWeb(
-          proc.stdout,
-        ) as ReadableStream<Uint8Array>;
-        const stream = acp.ndJsonStream(writable, readable);
-        conn = clientApp.connect(stream);
+          const writable = Writable.toWeb(
+            proc.stdin,
+          ) as WritableStream<Uint8Array>;
+          const readable = Readable.toWeb(
+            proc.stdout,
+          ) as ReadableStream<Uint8Array>;
+          const stream = acp.ndJsonStream(writable, readable);
+          conn = clientApp.connect(stream);
+        }
       }
 
       this.connection = conn;
@@ -364,19 +394,40 @@ export class AcpClientSession {
             ]
           : [];
 
-      const created = await conn.agent.request(acp.methods.agent.session.new, {
-        cwd: realRoot,
-        mcpServers,
-      });
+      const supportsLoadSession = Boolean(
+        initRes.agentCapabilities?.loadSession,
+      );
+      let resolvedSessionId: string | null = null;
+      if (this.opts.sessionId && supportsLoadSession) {
+        try {
+          await conn.agent.request(acp.methods.agent.session.load, {
+            sessionId: this.opts.sessionId,
+            cwd: realRoot,
+            mcpServers,
+          });
+          resolvedSessionId = this.opts.sessionId;
+          // Loaded sessions already have context history
+          this.turnCount = 1;
+        } catch {
+          resolvedSessionId = null;
+        }
+      }
+      if (!resolvedSessionId) {
+        const created = await conn.agent.request(acp.methods.agent.session.new, {
+          cwd: realRoot,
+          mcpServers,
+        });
+        resolvedSessionId = created.sessionId;
+      }
 
       if (this.closed) {
         throw new Error("ACP connection closed during initialization.");
       }
 
-      this.acpSessionId = created.sessionId;
+      this.acpSessionId = resolvedSessionId;
       this.setStatus("ready");
-      this.opts.callbacks.onSessionReady(created.sessionId);
-      return created.sessionId;
+      this.opts.callbacks.onSessionReady(resolvedSessionId);
+      return resolvedSessionId;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.terminateWithError(msg);
@@ -471,6 +522,11 @@ export class AcpClientSession {
   }
 
   private handleSessionUpdate(update: acp.SessionUpdate): void {
+    if (update.sessionUpdate === "user_message_chunk") {
+      const text = extractTextFromContent(update.content);
+      if (text) this.opts.callbacks.onUserTextChunk?.(text);
+      return;
+    }
     if (update.sessionUpdate === "agent_message_chunk") {
       const text = extractTextFromContent(update.content);
       if (text) this.opts.callbacks.onAssistantTextChunk(text);
@@ -552,5 +608,102 @@ export class AcpClientSession {
         options,
       });
     });
+  }
+}
+
+/**
+ * Probes an ACP endpoint (stdio, WS, or HTTP) for saved sessions via `session/list`.
+ * Closes the temporary connection cleanly before returning.
+ */
+export async function probeAcpEndpointSessions(
+  preset: AcpAgentPreset,
+  cwd: string,
+  customTarget?: acp.Stream | acp.AgentApp,
+): Promise<{
+  supportsList: boolean;
+  supportsLoad: boolean;
+  sessions: AcpSessionSummary[];
+}> {
+  const realRoot = await fs.realpath(cwd).catch(() => cwd);
+  const clientApp = acp.client({ name: "pamet-guided-review-probe" });
+  let proc: ChildProcessWithoutNullStreams | null = null;
+  let conn: acp.ClientConnection | null = null;
+
+  try {
+    if (customTarget) {
+      conn =
+        "writable" in customTarget
+          ? clientApp.connect(customTarget)
+          : clientApp.connect(customTarget);
+    } else {
+      const transport = inferAcpTransport(preset);
+      if (transport === "ws") {
+        const url = preset.url?.trim();
+        if (!url) throw new Error("ACP WebSocket endpoint requires a URL.");
+        conn = clientApp.connect(
+          createWebSocketStream(url, {
+            WebSocket: WebSocket as unknown as NonNullable<
+              Parameters<typeof createWebSocketStream>[1]
+            >["WebSocket"],
+            headers: preset.headers,
+          }),
+        );
+      } else if (transport === "http") {
+        const url = preset.url?.trim();
+        if (!url) throw new Error("ACP HTTP endpoint requires a URL.");
+        conn = clientApp.connect(
+          createHttpStream(url, { headers: preset.headers }),
+        );
+      } else {
+        const command = preset.command?.trim();
+        if (!command) throw new Error("ACP stdio endpoint requires a command.");
+        proc = spawn(command, preset.args ?? [], {
+          cwd: realRoot,
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, ...(preset.env ?? {}) },
+        });
+        const writable = Writable.toWeb(proc.stdin) as WritableStream<Uint8Array>;
+        const readable = Readable.toWeb(proc.stdout) as ReadableStream<Uint8Array>;
+        conn = clientApp.connect(acp.ndJsonStream(writable, readable));
+      }
+    }
+
+    const initRes = await conn.agent.request(acp.methods.agent.initialize, {
+      protocolVersion: acp.PROTOCOL_VERSION,
+      clientInfo: { name: "pamet-guided-review", version: "0.1.0" },
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+    });
+
+    const supportsLoad = Boolean(initRes.agentCapabilities?.loadSession);
+    const supportsList = Boolean(
+      initRes.agentCapabilities?.sessionCapabilities?.list,
+    );
+    if (!supportsList) {
+      return { supportsList: false, supportsLoad, sessions: [] };
+    }
+
+    const listed = await conn.agent.request(acp.methods.agent.session.list, {
+      cwd: realRoot,
+    });
+    const sessions: AcpSessionSummary[] = (listed.sessions ?? []).map((s) => ({
+      sessionId: s.sessionId,
+      title: s.title ?? null,
+      cwd: s.cwd ?? null,
+      updatedAt: s.updatedAt ?? null,
+    }));
+    return { supportsList: true, supportsLoad, sessions };
+  } finally {
+    try {
+      conn?.close();
+    } catch {
+      // ignore
+    }
+    if (proc) {
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+    }
   }
 }

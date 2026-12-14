@@ -47,6 +47,7 @@ import type {
   LocalAssetMap,
   PermissionOptionView,
   ReaderRequest,
+  T3ThreadSummary,
 } from "@shared/model/types";
 import type {
   StoreDeltaMessage,
@@ -88,6 +89,17 @@ export class SessionViewState extends ProjectedViewState {
 
   @computed get acpPresets(): AcpAgentPreset[] {
     return safeJsonParse<AcpAgentPreset[]>(this.data.acp_presets_json, []);
+  }
+
+  @computed get t3Threads(): T3ThreadSummary[] {
+    return safeJsonParse<T3ThreadSummary[]>(this.data.t3_threads_json, []);
+  }
+
+  @computed get t3SuggestedThread(): T3ThreadSummary | null {
+    return safeJsonParse<T3ThreadSummary | null>(
+      this.data.t3_suggested_thread_json,
+      null,
+    );
   }
 
   @computed get pendingRequest(): ReaderRequest | null {

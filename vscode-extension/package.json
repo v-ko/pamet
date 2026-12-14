@@ -40,35 +40,8 @@
         },
         "pametReview.acpAgents": {
           "type": "array",
-          "default": [
-            {
-              "id": "opencode",
-              "label": "OpenCode (ACP)",
-              "command": "opencode",
-              "args": [
-                "acp"
-              ]
-            },
-            {
-              "id": "vii-acp",
-              "label": "Vii Local (ACP)",
-              "command": "vii-acp",
-              "args": []
-            },
-            {
-              "id": "claude-code-acp",
-              "label": "Claude Code (ACP)",
-              "command": "claude-code-acp",
-              "args": []
-            },
-            {
-              "id": "codex-acp",
-              "label": "Codex (ACP)",
-              "command": "codex-acp",
-              "args": []
-            }
-          ],
-          "description": "Configured ACP-compliant agents available to connect directly to review sessions over stdio.",
+          "default": [],
+          "description": "Custom ACP-compliant endpoints (stdio command+args such as `copilot --acp`, or ws:// / http:// URLs) configured via the toolbar or settings.",
           "items": {
             "type": "object",
             "properties": {
@@ -78,12 +51,29 @@
               "label": {
                 "type": "string"
               },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "stdio",
+                  "ws",
+                  "http"
+                ]
+              },
               "command": {
                 "type": "string"
               },
               "args": {
                 "type": "array",
                 "items": {
+                  "type": "string"
+                }
+              },
+              "url": {
+                "type": "string"
+              },
+              "headers": {
+                "type": "object",
+                "additionalProperties": {
                   "type": "string"
                 }
               },
@@ -96,8 +86,7 @@
             },
             "required": [
               "id",
-              "label",
-              "command"
+              "label"
             ]
           }
         },
@@ -132,7 +121,7 @@
       {
         "name": "guidedReview_openSession",
         "displayName": "Open suggestion session",
-        "modelDescription": "Open a suggestion session for a Markdown document, or start one with a blank document without a path. Joins the existing session of the same document. Returns the session name that the other guidedReview tools take.",
+        "modelDescription": "Open a suggestion session for a Markdown document, or start one with a blank document without a path. Joins the existing session of the same document. Optionally pass `t3ThreadId` (from `t3_thread_configure()` with no args) to self-hook a T3 Code thread so reader feedback is pushed directly with zero polling. Returns the session name that the other guidedReview tools take.",
         "userDescription": "Open a suggestion session for a Markdown document, or a blank document.",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "guidedReviewOpen",
@@ -144,15 +133,47 @@
             "path": {
               "type": "string",
               "description": "Absolute path to a saved Markdown file. Omit it to start a suggestion session with a blank document."
+            },
+            "t3ThreadId": {
+              "type": "string",
+              "description": "Optional T3 Code thread ID to attach immediately for push-based feedback (zero polling)."
             }
           },
           "additionalProperties": false
         }
       },
       {
+        "name": "guidedReview_attachT3Thread",
+        "displayName": "Attach T3 Code thread to review session",
+        "modelDescription": "Attach a local T3 Code thread to an existing Guided Review session so live chat mirrors in VS Code and reader feedback is pushed straight into the T3 thread without calling waitForFeedback. Agents inside T3 Code can obtain their own threadId via `t3_thread_configure()` with no arguments.",
+        "userDescription": "Attach a local T3 Code thread to a review session.",
+        "canBeReferencedInPrompt": true,
+        "toolReferenceName": "guidedReviewAttachT3",
+        "icon": "$(plug)",
+        "when": "isWorkspaceTrusted",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "session": {
+              "type": "string",
+              "description": "Name of the suggestion session."
+            },
+            "threadId": {
+              "type": "string",
+              "description": "Local T3 Code thread ID to attach."
+            }
+          },
+          "required": [
+            "session",
+            "threadId"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
         "name": "guidedReview_waitForFeedback",
         "displayName": "Wait for suggestion session feedback",
-        "modelDescription": "Wait until the reader sends feedback in the suggestion session, or the timeout ends. On Send, flushes the session event stream (suggestion.accepted, suggestion.declined, anchor.ambiguous, anchor.broken, blocks.outdated, reader.request). Note: When running as an ACP agent inside Pamet Guided Review, feedback is pushed directly as your next prompt — you do NOT need to call waitForFeedback.",
+        "modelDescription": "Wait until the reader sends feedback in the suggestion session, or the timeout ends. On Send, flushes the session event stream (suggestion.accepted, suggestion.declined, anchor.ambiguous, anchor.broken, blocks.outdated, reader.request). Recommended timeoutSeconds is 1800 (30 minutes). Note: When attached as a T3 Code thread or ACP agent inside Pamet Guided Review, feedback is pushed directly as your next message — you do NOT need to call waitForFeedback.",
         "userDescription": "Wait for a request from the suggestion session.",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "guidedReviewWait",
@@ -167,7 +188,7 @@
             },
             "timeoutSeconds": {
               "type": "number",
-              "description": "1-600, default 60."
+              "description": "1-1800 (up to 30 minutes), default and recommended 1800."
             },
             "includeContent": {
               "type": "boolean",
@@ -526,7 +547,13 @@
       },
       {
         "command": "pametReview.connectAcpAgent",
-        "title": "Connect ACP Agent to Active Session",
+        "title": "Connect ACP Endpoint to Active Session",
+        "category": "Pamet Review",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pametReview.attachT3Thread",
+        "title": "Attach T3 Code Thread to Active Session",
         "category": "Pamet Review",
         "enablement": "isWorkspaceTrusted"
       }
@@ -572,7 +599,8 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "vscode-oniguruma": "^2.0.1",
-    "vscode-textmate": "^9.3.2"
+    "vscode-textmate": "^9.3.2",
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.0",
@@ -581,6 +609,7 @@
     "@types/react": "^18.3.20",
     "@types/react-dom": "^18.3.6",
     "@types/vscode": "^1.95.0",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^4.4.1",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.25.4",

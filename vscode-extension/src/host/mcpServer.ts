@@ -72,6 +72,9 @@ export class McpHttpServer {
       const server = http.createServer((req, res) => {
         void this.handleHttp(req, res);
       });
+      // Disable Node's 300s default requestTimeout so long (up to 30-min) SSE waitForFeedback
+      // requests stay alive cleanly until the reader responds or the timeout elapses.
+      server.requestTimeout = 0;
 
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);

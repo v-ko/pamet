@@ -7,7 +7,7 @@
  */
 
 import type { DeltaData } from "sivkit/model/Delta";
-import type { SelectionQuote } from "./types";
+import type { AcpAgentPreset, SelectionQuote } from "./types";
 
 /** Serialized entity record in a full store snapshot. */
 export interface SerializedEntityRecord {
@@ -79,8 +79,15 @@ export type WebviewCommandPayload =
       line: number;
     }
   | { command: "openLink"; href: string }
-  | { command: "connectAcp"; agentId: string }
+  | { command: "connectAcp"; agentId: string; sessionId?: string }
   | { command: "disconnectAcp" }
+  | { command: "listAcpSessions"; agentId: string }
+  | { command: "saveAcpEndpoint"; endpoint: AcpAgentPreset }
+  | { command: "removeAcpEndpoint"; agentId: string }
+  | { command: "attachT3Thread"; threadId: string }
+  | { command: "detachT3Thread" }
+  | { command: "openT3Thread"; threadId?: string }
+  | { command: "dismissT3Suggestion" }
   | {
       command: "resolvePermission";
       requestId: string;

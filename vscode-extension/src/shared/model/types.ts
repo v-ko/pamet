@@ -7,7 +7,10 @@ export type AgentState =
   | "listening"
   | "working"
   | "acp-idle"
-  | "acp-running";
+  | "acp-running"
+  | "t3-idle"
+  | "t3-running"
+  | "t3-waiting";
 
 export type AcpStatus =
   | "disconnected"
@@ -16,15 +19,48 @@ export type AcpStatus =
   | "running"
   | "error";
 
+export type T3Status =
+  | "disconnected"
+  | "connecting"
+  | "attached"
+  | "running"
+  | "waiting"
+  | "error";
+
 export type StagedStatus = "staged" | "unstaged" | "unverified" | "none";
+
+export type AcpTransportKind = "stdio" | "ws" | "http";
 
 export interface AcpAgentPreset {
   id: string;
   label: string;
-  command: string;
-  args: string[];
+  transport?: AcpTransportKind;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
   env?: Record<string, string>;
   available?: boolean;
+}
+
+export interface AcpSessionSummary {
+  sessionId: string;
+  title?: string | null;
+  cwd?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface T3ThreadSummary {
+  threadId: string;
+  title: string;
+  status: string;
+  isRunning: boolean;
+  isWaiting: boolean;
+  branch?: string | null;
+  worktreePath?: string | null;
+  projectId?: string | null;
+  workspaceMatch?: boolean;
+  updatedAt?: string | null;
 }
 
 export interface SelectionQuote {

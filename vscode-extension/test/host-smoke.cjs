@@ -244,10 +244,11 @@ async function run() {
       return JSON.parse(part.value);
     }
 
-    // 1. Verify all 10 guidedReview_* LM tools and pametReview.* commands registered.
+    // 1. Verify all 11 guidedReview_* LM tools and pametReview.* commands registered.
     const expectedTools = [
       "guidedReview_listSessions",
       "guidedReview_openSession",
+      "guidedReview_attachT3Thread",
       "guidedReview_waitForFeedback",
       "guidedReview_addSuggestions",
       "guidedReview_moveSuggestions",
@@ -262,7 +263,7 @@ async function run() {
         expectedTools.every((t) =>
           vscode.lm.tools.some((tool) => tool.name === t),
         ),
-      "all 10 guidedReview LM tools",
+      "all 11 guidedReview LM tools",
     );
     await waitFor(async () => {
       const commands = await vscode.commands.getCommands(true);
@@ -272,6 +273,7 @@ async function run() {
         "pametReview.openPinnedSession",
         "pametReview.deleteSession",
         "pametReview.connectAcpAgent",
+        "pametReview.attachT3Thread",
       ].every((cmd) => commands.includes(cmd));
     }, "pametReview commands registered after activation");
     await trace("CHECK 1_tools_and_commands", { toolCount: expectedTools.length });
@@ -685,12 +687,23 @@ async function run() {
     // 9. Native ACP Agent end-to-end inside VS Code (stdio ACP + MCP HTTP handoff +
     //    workspace-bounded fs/read_text_file + streaming thought/tool/permission + live MCP tool call!).
     await wv.client.evaluate(
+      `document.querySelector('.pr-agent-pill-btn').click()`,
+      wv.contextId,
+    );
+    await waitFor(
+      () =>
+        wv.client.evaluate(
+          `Boolean(document.querySelector('.pr-agent-popover'))`,
+          wv.contextId,
+        ),
+      "unified Agent / Thread popover opened",
+    );
+    await wv.client.evaluate(
       `(() => {
-        const sel = document.querySelector('.pr-acp-controls select.pr-select');
-        sel.value = 'smoke-acp';
-        sel.dispatchEvent(new Event('change', { bubbles: true }));
-        const btn = [...document.querySelectorAll('.pr-acp-controls button')]
-          .find((b) => b.textContent.includes('Connect ACP'));
+        const block = [...document.querySelectorAll('.pr-acp-endpoint-block')]
+          .find((el) => el.textContent.includes('Smoke ACP Agent'));
+        const btn = [...block.querySelectorAll('button')]
+          .find((b) => b.textContent.trim() === 'Connect');
         btn.click();
       })()`,
       wv.contextId,
@@ -774,10 +787,22 @@ async function run() {
     );
     await trace("CHECK 9_acp_stdio_permission_and_mcp_handoff", acpFinal);
 
-    // Disconnect ACP cleanly and check zero uncaught webview exceptions.
+    // Disconnect ACP cleanly via unified popover and check zero uncaught webview exceptions.
+    await wv.client.evaluate(
+      `document.querySelector('.pr-agent-pill-btn').click()`,
+      wv.contextId,
+    );
+    await waitFor(
+      () =>
+        wv.client.evaluate(
+          `Boolean(document.querySelector('.pr-agent-popover'))`,
+          wv.contextId,
+        ),
+      "popover opened for ACP disconnect",
+    );
     await wv.client.evaluate(
       `(() => {
-        const btn = [...document.querySelectorAll('.pr-acp-controls button')]
+        const btn = [...document.querySelectorAll('.pr-agent-popover button')]
           .find((b) => b.textContent.trim() === 'Disconnect');
         if (btn) btn.click();
       })()`,

@@ -11,7 +11,7 @@
  */
 
 import { Entity, type EntityData, entityType } from "sivkit/model/Entity";
-import type { AcpStatus, AgentState, StagedStatus } from "./types";
+import type { AcpStatus, AgentState, StagedStatus, T3Status } from "./types";
 
 // ---------------------------------------------------------------------------
 // 1. ReviewSession — session root & runtime coordination state
@@ -33,6 +33,13 @@ export interface ReviewSessionData extends EntityData {
   acp_status: AcpStatus;
   acp_error: string | null;
   acp_presets_json: string;
+  t3_connected: boolean;
+  t3_thread_id: string | null;
+  t3_thread_title: string | null;
+  t3_status: T3Status;
+  t3_error: string | null;
+  t3_threads_json: string;
+  t3_suggested_thread_json: string | null;
   pending_request_json: string | null;
   delivered_request_id: string | null;
   can_undo: boolean;
@@ -185,7 +192,7 @@ export class Suggestion extends Entity<SuggestionData> {
 // ---------------------------------------------------------------------------
 
 export type ChatRole = "user" | "assistant" | "system";
-export type ChatSource = "acp" | "mcp-comment" | "mcp-request";
+export type ChatSource = "acp" | "t3" | "mcp-comment" | "mcp-request";
 export type ChatMessageStatus = "running" | "complete" | "error";
 
 export interface ChatMessageEntityData extends EntityData {

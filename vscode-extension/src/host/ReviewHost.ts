@@ -18,6 +18,8 @@ import { SyntaxHighlighter } from "./syntax";
 import { FileWatchers } from "./watchers";
 import { McpHttpServer, type McpToolDefinition, type McpToolHandler } from "./mcpServer";
 import { DEFAULT_ACP_PRESETS, probeAcpPresets } from "./acp/presets";
+import { probeAcpEndpointSessions } from "./acp/AcpClientManager";
+import { T3BridgeManager } from "./t3/T3BridgeManager";
 import { contained, git } from "./git";
 import {
   captureInspection,
@@ -65,6 +67,7 @@ export class ReviewHost implements vscode.Disposable {
   private readonly watchedBySession = new Map<string, Set<string>>();
   private readonly highlighter: SyntaxHighlighter;
   private readonly watchers: FileWatchers;
+  private readonly t3Bridge: T3BridgeManager;
   private readonly disposables: vscode.Disposable[] = [];
   private mcpServer: McpHttpServer | null = null;
   private opening: Promise<unknown> = Promise.resolve();
@@ -84,10 +87,12 @@ export class ReviewHost implements vscode.Disposable {
         void session.refreshLiveBlocks();
       }
     });
+    this.t3Bridge = new T3BridgeManager();
   }
 
   async activate(): Promise<void> {
     await fs.mkdir(this.storageRoot, { recursive: true });
+    this.t3Bridge.start();
 
     // Virtual document provider for HEAD content in native vscode.diff views
     this.disposables.push(
@@ -202,6 +207,11 @@ export class ReviewHost implements vscode.Disposable {
         ) {
           void this.configureMcpServer();
         }
+        if (e.affectsConfiguration("pametReview.acpAgents")) {
+          for (const s of this.sessions.values()) {
+            void s.refreshAcpPresets();
+          }
+        }
       }),
     );
 
@@ -211,6 +221,7 @@ export class ReviewHost implements vscode.Disposable {
   }
 
   dispose(): void {
+    void this.t3Bridge.dispose();
     void this.mcpServer?.stop();
     this.watchers.dispose();
     this.highlighter.dispose();
@@ -300,14 +311,22 @@ export class ReviewHost implements vscode.Disposable {
             return;
           }
           const presets = await this.getConfiguredAcpPresets();
+          if (!presets.length) {
+            void this.vscodeApi.window.showInformationMessage(
+              "No ACP endpoints configured yet. Add one via the Agent picker in the review toolbar or `pametReview.acpAgents` settings.",
+            );
+            return;
+          }
           const picked = await this.vscodeApi.window.showQuickPick(
             presets.map((p) => ({
               label: p.label,
-              description: `${p.command} ${p.args.join(" ")}`.trim(),
-              detail: p.available ? "Installed" : "Not found in PATH",
+              description:
+                p.url?.trim() ||
+                `${p.command ?? ""} ${(p.args ?? []).join(" ")}`.trim(),
+              detail: p.available ? "Ready" : "Unavailable",
               id: p.id,
             })),
-            { placeHolder: "Select an ACP agent to connect to this session" },
+            { placeHolder: "Select an ACP endpoint to connect to this session" },
           );
           if (!picked) return;
           try {
@@ -315,6 +334,52 @@ export class ReviewHost implements vscode.Disposable {
           } catch (err) {
             void this.vscodeApi.window.showErrorMessage(
               `ACP connect failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        },
+      ),
+      this.vscodeApi.commands.registerCommand(
+        "pametReview.attachT3Thread",
+        async () => {
+          const session = this.activeSessionName
+            ? this.sessions.get(this.activeSessionName)
+            : [...this.sessions.values()][0];
+          if (!session) {
+            void this.vscodeApi.window.showWarningMessage(
+              "Open a Pamet Guided Review session first.",
+            );
+            return;
+          }
+          if (!this.t3Bridge.isConnected) {
+            void this.vscodeApi.window.showWarningMessage(
+              "Local T3 Code server is not connected.",
+            );
+            return;
+          }
+          const threads = this.t3Bridge.listThreads(this.getWorkspaceRoots());
+          if (!threads.length) {
+            void this.vscodeApi.window.showInformationMessage(
+              "No active T3 Code threads found.",
+            );
+            return;
+          }
+          const picked = await this.vscodeApi.window.showQuickPick(
+            threads.map((t) => ({
+              label: `${t.isRunning ? "$(sync~spin) " : t.isWaiting ? "$(bell) " : ""}${t.title}`,
+              description: [t.branch, t.workspaceMatch ? "workspace" : null]
+                .filter(Boolean)
+                .join(" · "),
+              detail: t.threadId,
+              threadId: t.threadId,
+            })),
+            { placeHolder: "Select a T3 Code thread to attach to this session" },
+          );
+          if (!picked) return;
+          try {
+            await session.attachT3Thread(picked.threadId);
+          } catch (err) {
+            void this.vscodeApi.window.showErrorMessage(
+              `Attach T3 thread failed: ${err instanceof Error ? err.message : String(err)}`,
             );
           }
         },
@@ -424,7 +489,8 @@ export class ReviewHost implements vscode.Disposable {
 
   async openSession(
     docPath?: string,
-  ): Promise<{ session: string; document: string }> {
+    opts?: { t3ThreadId?: string; fromExternalMcp?: boolean },
+  ): Promise<{ session: string; document: string; t3ThreadId?: string }> {
     const task = this.opening.catch(() => {}).then(async () => {
       let canonicalPath: string | null = null;
       if (docPath) {
@@ -442,7 +508,18 @@ export class ReviewHost implements vscode.Disposable {
         if (existing) {
           const controller = await this.getOrLoadSession(existing.session);
           this.openPanelForSession(controller);
-          return { session: controller.name, document: controller.docPath };
+          if (opts?.t3ThreadId) {
+            await controller.attachT3Thread(opts.t3ThreadId);
+          } else if (opts?.fromExternalMcp) {
+            controller.notifyExternalMcpActivity();
+          }
+          return {
+            session: controller.name,
+            document: controller.docPath,
+            ...(controller.attachedT3ThreadId && {
+              t3ThreadId: controller.attachedT3ThreadId,
+            }),
+          };
         }
       }
 
@@ -468,14 +545,27 @@ export class ReviewHost implements vscode.Disposable {
       this.sessions.set(name, controller);
       this.openPanelForSession(controller);
 
-      const defaultAcp = this.vscodeApi.workspace
-        .getConfiguration("pametReview")
-        .get<string>("defaultAcpAgent", "");
-      if (defaultAcp) {
-        void controller.connectAcp(defaultAcp).catch(() => {});
+      if (opts?.t3ThreadId) {
+        await controller.attachT3Thread(opts.t3ThreadId);
+      } else {
+        if (opts?.fromExternalMcp) {
+          controller.notifyExternalMcpActivity();
+        }
+        const defaultAcp = this.vscodeApi.workspace
+          .getConfiguration("pametReview")
+          .get<string>("defaultAcpAgent", "");
+        if (defaultAcp) {
+          void controller.connectAcp(defaultAcp).catch(() => {});
+        }
       }
 
-      return { session: controller.name, document: controller.docPath };
+      return {
+        session: controller.name,
+        document: controller.docPath,
+        ...(controller.attachedT3ThreadId && {
+          t3ThreadId: controller.attachedT3ThreadId,
+        }),
+      };
     });
     this.opening = task;
     return task;
@@ -818,12 +908,56 @@ export class ReviewHost implements vscode.Disposable {
         return { ok: true };
 
       case "connectAcp": {
-        const sessionId = await controller.connectAcp(payload.agentId);
+        const sessionId = await controller.connectAcp(
+          payload.agentId,
+          payload.sessionId ? { sessionId: payload.sessionId } : undefined,
+        );
         return { sessionId };
       }
 
       case "disconnectAcp":
         await controller.disconnectAcp();
+        return { ok: true };
+
+      case "listAcpSessions": {
+        const presets = await this.getConfiguredAcpPresets();
+        const preset = presets.find((p) => p.id === payload.agentId);
+        if (!preset) {
+          throw new Error(`Unknown ACP endpoint: ${payload.agentId}`);
+        }
+        const cwd =
+          this.vscodeApi.workspace.getWorkspaceFolder(
+            this.vscodeApi.Uri.file(controller.docPath),
+          )?.uri.fsPath ??
+          this.vscodeApi.workspace.workspaceFolders?.[0]?.uri.fsPath ??
+          path.dirname(controller.docPath);
+        return probeAcpEndpointSessions(preset, cwd);
+      }
+
+      case "saveAcpEndpoint":
+        return this.saveAcpEndpoint(payload.endpoint);
+
+      case "removeAcpEndpoint":
+        return this.removeAcpEndpoint(payload.agentId);
+
+      case "attachT3Thread":
+        return controller.attachT3Thread(payload.threadId);
+
+      case "detachT3Thread":
+        await controller.detachT3Thread();
+        return { ok: true };
+
+      case "openT3Thread": {
+        const tid = payload.threadId || controller.attachedT3ThreadId;
+        if (!tid) throw new Error("No T3 thread selected.");
+        const url = this.t3Bridge.desktopUrlForThread(tid);
+        if (!url) throw new Error("Local T3 environment ID is unavailable.");
+        await this.vscodeApi.env.openExternal(this.vscodeApi.Uri.parse(url));
+        return { url };
+      }
+
+      case "dismissT3Suggestion":
+        controller.dismissT3Suggestion();
         return { ok: true };
 
       case "resolvePermission":
@@ -1132,6 +1266,8 @@ export class ReviewHost implements vscode.Disposable {
         )?.uri.fsPath ??
         this.vscodeApi.workspace.workspaceFolders?.[0]?.uri.fsPath ??
         path.dirname(docPath),
+      getWorkspaceRoots: () => this.getWorkspaceRoots(),
+      t3Bridge: this.t3Bridge,
       onWatchedFilesChanged: (sessionName, files) => {
         this.watchedBySession.set(sessionName, files);
         this.syncAllWatchers();
@@ -1157,15 +1293,104 @@ export class ReviewHost implements vscode.Disposable {
       .get<number>("mcpPort", 0);
   }
 
+  private getWorkspaceRoots(): string[] {
+    return (this.vscodeApi.workspace.workspaceFolders ?? []).map(
+      (f) => f.uri.fsPath,
+    );
+  }
+
   private async getConfiguredAcpPresets(): Promise<AcpAgentPreset[]> {
     const configured = this.vscodeApi.workspace
       .getConfiguration("pametReview")
       .get<AcpAgentPreset[]>("acpAgents", DEFAULT_ACP_PRESETS);
-    return probeAcpPresets(configured);
+    return probeAcpPresets(Array.isArray(configured) ? configured : []);
+  }
+
+  private async saveAcpEndpoint(
+    endpoint: AcpAgentPreset,
+  ): Promise<{ presets: AcpAgentPreset[] }> {
+    const label = (endpoint.label || "").trim();
+    const transport =
+      endpoint.transport ??
+      (endpoint.url?.trim()
+        ? /^wss?:\/\//i.test(endpoint.url.trim())
+          ? "ws"
+          : "http"
+        : "stdio");
+    if (!label) throw new Error("ACP endpoint label is required.");
+    if (transport === "stdio" && !endpoint.command?.trim()) {
+      throw new Error("ACP stdio command is required.");
+    }
+    if (transport !== "stdio" && !endpoint.url?.trim()) {
+      throw new Error("ACP endpoint URL is required.");
+    }
+    const id =
+      endpoint.id?.trim() ||
+      label
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "") ||
+      `acp-${Date.now().toString(36)}`;
+    const clean: AcpAgentPreset = {
+      id,
+      label,
+      transport,
+      ...(transport === "stdio"
+        ? {
+            command: endpoint.command!.trim(),
+            args: Array.isArray(endpoint.args)
+              ? endpoint.args.map((a) => String(a)).filter(Boolean)
+              : [],
+          }
+        : { url: endpoint.url!.trim() }),
+      ...(endpoint.headers && Object.keys(endpoint.headers).length
+        ? { headers: endpoint.headers }
+        : {}),
+      ...(endpoint.env && Object.keys(endpoint.env).length
+        ? { env: endpoint.env }
+        : {}),
+    };
+
+    const cfg = this.vscodeApi.workspace.getConfiguration("pametReview");
+    const existing = cfg.get<AcpAgentPreset[]>("acpAgents", []);
+    const next = [
+      ...(Array.isArray(existing) ? existing.filter((e) => e.id !== id) : []),
+      clean,
+    ];
+    await cfg.update(
+      "acpAgents",
+      next,
+      this.vscodeApi.ConfigurationTarget.Global,
+    );
+    const probed = await probeAcpPresets(next);
+    for (const s of this.sessions.values()) {
+      await s.refreshAcpPresets();
+    }
+    return { presets: probed };
+  }
+
+  private async removeAcpEndpoint(
+    agentId: string,
+  ): Promise<{ presets: AcpAgentPreset[] }> {
+    const cfg = this.vscodeApi.workspace.getConfiguration("pametReview");
+    const existing = cfg.get<AcpAgentPreset[]>("acpAgents", []);
+    const next = Array.isArray(existing)
+      ? existing.filter((e) => e.id !== agentId)
+      : [];
+    await cfg.update(
+      "acpAgents",
+      next,
+      this.vscodeApi.ConfigurationTarget.Global,
+    );
+    const probed = await probeAcpPresets(next);
+    for (const s of this.sessions.values()) {
+      await s.refreshAcpPresets();
+    }
+    return { presets: probed };
   }
 
   // -------------------------------------------------------------------------
-  // Shared 10 Agent Tools (VS Code LM Tools + Streamable HTTP MCP Server)
+  // Shared 11 Agent Tools (VS Code LM Tools + Streamable HTTP MCP Server)
   // -------------------------------------------------------------------------
 
   private buildToolHandlers(): Map<string, McpToolHandler> {
@@ -1175,19 +1400,31 @@ export class ReviewHost implements vscode.Disposable {
 
     map.set("guidedReview_openSession", async (args) => {
       const p = typeof args.path === "string" ? args.path : undefined;
-      return this.openSession(p);
+      const t3ThreadId =
+        typeof args.t3ThreadId === "string" && args.t3ThreadId.trim()
+          ? args.t3ThreadId.trim()
+          : undefined;
+      return this.openSession(p, { t3ThreadId, fromExternalMcp: true });
+    });
+
+    map.set("guidedReview_attachT3Thread", async (args) => {
+      const session = await this.getOrLoadSession(String(args.session ?? ""));
+      const threadId = String(args.threadId ?? "").trim();
+      if (!threadId) throw new Error("threadId is required.");
+      return session.attachT3Thread(threadId);
     });
 
     map.set("guidedReview_waitForFeedback", async (args, signal) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
       const timeoutSeconds =
-        typeof args.timeoutSeconds === "number" ? args.timeoutSeconds : 60;
+        typeof args.timeoutSeconds === "number" ? args.timeoutSeconds : 1800;
       const includeContent = Boolean(args.includeContent);
       return session.waitForFeedback(timeoutSeconds, includeContent, signal);
     });
 
     map.set("guidedReview_addSuggestions", async (args) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
+      session.notifyExternalMcpActivity();
       const list = Array.isArray(args.suggestions) ? args.suggestions : [];
       const index = typeof args.index === "number" ? args.index : 0;
       return session.addSuggestions(list, index);
@@ -1216,6 +1453,7 @@ export class ReviewHost implements vscode.Disposable {
 
     map.set("guidedReview_addComment", async (args) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
+      session.notifyExternalMcpActivity();
       return session.addComment(String(args.markdown ?? ""));
     });
 

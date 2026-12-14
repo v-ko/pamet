@@ -38,13 +38,23 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
     const latestAssistant = replica.latestAssistantMessage;
     const pendingPermissions = replica.pendingPermissions;
     const pendingRequest = session?.pendingRequest ?? null;
+    const isT3Attached = Boolean(session?.data.t3_thread_id);
+    const isT3Running =
+      isT3Attached &&
+      (session?.data.t3_status === "running" ||
+        session?.data.t3_status === "waiting");
+    const isT3Connecting = isT3Attached && session?.data.t3_status === "connecting";
     const isAcpRunning = session?.data.acp_status === "running";
     const isAcpConnecting = session?.data.acp_status === "connecting";
-    const isBusy =
+    // When attached to a T3 thread mid-turn, allow queuing another message alongside Cancel!
+    const inputDisabled =
       isAcpRunning ||
       isAcpConnecting ||
+      isT3Connecting ||
       Boolean(pendingRequest) ||
       local.isBusy("sendPrompt");
+    const canCancel = isAcpRunning || isT3Running || Boolean(pendingRequest);
+    const suggestedT3 = session?.t3SuggestedThread ?? null;
 
     const chatMessages = useMemo(
       () => messages.map((m) => m.asChatMessage),
@@ -96,7 +106,11 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
       );
     };
 
-    const sendLabel = local.draftPrompt.trim() ? "Send" : "Suggest";
+    const sendLabel = isT3Running
+      ? "Queue"
+      : local.draftPrompt.trim()
+        ? "Send"
+        : "Suggest";
 
     return (
       <section className="pr-chat-pane" aria-label="Chat and feedback">
@@ -151,6 +165,40 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
         {!local.chatCollapsed && (
           <>
             <div ref={replyRef} className="pr-chat-body">
+              {suggestedT3 && !isT3Attached && (
+                <div className="pr-t3-suggest-banner">
+                  <span>
+                    Active T3 thread detected: <strong>{suggestedT3.title}</strong>
+                  </span>
+                  <div className="pr-btn-group">
+                    <button
+                      type="button"
+                      className="pr-btn pr-btn-primary pr-btn-sm"
+                      onClick={() =>
+                        void runHostProcedure(local, "agent", () =>
+                          host.call({
+                            command: "attachT3Thread",
+                            threadId: suggestedT3.threadId,
+                          }),
+                        )
+                      }
+                    >
+                      Attach
+                    </button>
+                    <button
+                      type="button"
+                      className="pr-btn pr-btn-ghost pr-btn-sm"
+                      onClick={() =>
+                        void host.call({ command: "dismissT3Suggestion" })
+                      }
+                      aria-label="Dismiss T3 suggestion"
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {pendingPermissions.map((perm) => (
                 <div key={perm.data.id} className="pr-permission-card">
                   <div className="pr-permission-title">
@@ -200,15 +248,16 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
                     messages={chatMessages}
                     theme={isDark ? "dark" : "light"}
                     autoScroll={true}
-                    isRunning={isAcpRunning}
+                    isRunning={isAcpRunning || isT3Running}
                     showComposer={false}
                     canPrompt={false}
                     canCancel={false}
                   />
                 ) : (
                   <div className="pr-chat-empty">
-                    Connect an ACP agent above to chat directly (zero polling),
-                    or send feedback to an external MCP agent.
+                    Attach a local T3 Code thread or configure an ACP endpoint
+                    above (zero polling), or send feedback to an external MCP
+                    agent.
                   </div>
                 )
               ) : latestAssistant ? (
@@ -284,11 +333,15 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
                   className="pr-prompt-input"
                   rows={2}
                   value={local.draftPrompt}
-                  disabled={isBusy}
+                  disabled={inputDisabled}
                   placeholder={
-                    session?.data.acp_status === "ready"
-                      ? "Message ACP agent (Enter to send, Shift+Enter for newline)…"
-                      : "Ask for suggestions or send feedback (Enter to send)…"
+                    isT3Attached
+                      ? isT3Running
+                        ? "Queue next message for T3 thread (Enter to queue)…"
+                        : "Message T3 thread (Enter to send, Shift+Enter for newline)…"
+                      : session?.data.acp_status === "ready"
+                        ? "Message ACP agent (Enter to send, Shift+Enter for newline)…"
+                        : "Ask for suggestions or send feedback (Enter to send)…"
                   }
                   onChange={(e) => {
                     reviewActions.setDraftPrompt(local, e.target.value);
@@ -297,26 +350,28 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
-                      if (!isBusy) handleSend();
+                      if (!inputDisabled) handleSend();
                     }
                   }}
                 />
                 <div className="pr-composer-btns">
-                  {isBusy ? (
+                  {(!inputDisabled || isT3Running) && (
+                    <button
+                      type="button"
+                      className="pr-btn pr-btn-primary pr-btn-sm"
+                      disabled={inputDisabled}
+                      onClick={handleSend}
+                    >
+                      {sendLabel}
+                    </button>
+                  )}
+                  {canCancel && (
                     <button
                       type="button"
                       className="pr-btn pr-btn-danger pr-btn-sm"
                       onClick={handleCancel}
                     >
                       Cancel
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="pr-btn pr-btn-primary pr-btn-sm"
-                      onClick={handleSend}
-                    >
-                      {sendLabel}
                     </button>
                   )}
                 </div>

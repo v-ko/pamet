@@ -58,6 +58,8 @@ import type {
   PermissionOptionView,
   ReaderRequest,
   SessionEvent,
+  T3Status,
+  T3ThreadSummary,
 } from "@shared/model/types";
 import { SessionEventStream } from "./eventStream";
 import { WebviewStoreBridge, type WebviewTransport } from "./WebviewStoreBridge";
@@ -74,6 +76,11 @@ import { stageCores } from "./spans";
 import { git } from "./git";
 import { sha256Hex } from "./util";
 import { AcpClientSession } from "./acp/AcpClientManager";
+import type {
+  T3BridgeManager,
+  T3ThreadStreamUpdate,
+} from "./t3/T3BridgeManager";
+import { formatReviewPromptForT3 } from "./t3/t3Projection";
 
 registerReviewEntities();
 
@@ -104,7 +111,7 @@ interface PersistedSuggestionRecord {
 interface PersistedChatRecord {
   id: string;
   role: "user" | "assistant" | "system";
-  source: "acp" | "mcp-comment" | "mcp-request";
+  source: "acp" | "t3" | "mcp-comment" | "mcp-request";
   revision: string;
   rank: number;
   parts: ChatPart[];
@@ -122,6 +129,8 @@ interface PersistedSessionFile {
   comment?: { revision: string; reply: string };
   chat?: PersistedChatRecord[];
   pinned?: boolean;
+  t3ThreadId?: string;
+  acpBinding?: { agentId: string; sessionId: string };
 }
 
 interface UndoEntry {
@@ -175,6 +184,8 @@ export interface SessionHostHooks {
   ensureMcpUrlForAcp?(): Promise<string | null>;
   getAcpPresets(): Promise<AcpAgentPreset[]>;
   getWorkspaceCwd(documentPath: string): string;
+  getWorkspaceRoots?(): string[];
+  t3Bridge?: T3BridgeManager;
   onWatchedFilesChanged?(sessionName: string, files: Set<string>): void;
 }
 
@@ -222,8 +233,19 @@ export class SessionController {
   private acpStatus: AcpStatus = "disconnected";
   private acpError: string | null = null;
   private acpPresets: AcpAgentPreset[] = [];
+  private acpSavedBinding: { agentId: string; sessionId: string } | null = null;
   private activeAssistantMsgId: string | null = null;
   private activeAssistantParts: ChatPart[] = [];
+
+  private t3ThreadId: string | null = null;
+  private t3ThreadTitle: string | null = null;
+  private t3Status: T3Status = "disconnected";
+  private t3Error: string | null = null;
+  private t3UnsubThread: (() => void) | null = null;
+  private t3UnsubShell: (() => void) | null = null;
+  private t3ContextHeaderSent = false;
+  private t3SuggestedThread: T3ThreadSummary | null = null;
+  private t3DismissedSuggestedId: string | null = null;
 
   private serial: Promise<unknown> = Promise.resolve();
   private saveQueue: Promise<unknown> = Promise.resolve();
@@ -308,6 +330,7 @@ export class SessionController {
 
     this.nextId = Math.max(1, persisted?.nextId ?? 1);
     this.pinned = Boolean(persisted?.pinned);
+    this.acpSavedBinding = persisted?.acpBinding ?? null;
     this.documentSnapshot = persisted?.documentSnapshot ?? this.documentText;
     if (persisted?.pendingEvents?.length) {
       for (const ev of persisted.pendingEvents) this.eventStream.push(ev);
@@ -326,6 +349,7 @@ export class SessionController {
     if (persisted?.chat?.length) {
       const seenChatIds = new Set<string>();
       for (const msg of persisted.chat) {
+        if (msg.source === "t3") continue;
         this.nextChatRank = Math.max(this.nextChatRank, msg.rank + 1);
         const id = msg.id.startsWith("chat:") ? msg.id : `chat:${msg.id}`;
         if (seenChatIds.has(id)) continue;
@@ -410,6 +434,23 @@ export class SessionController {
     await this.refreshBlocksAndAssets();
     await this.savePersisted();
     this.startWatching();
+
+    if (this.hooks.t3Bridge) {
+      this.t3UnsubShell = this.hooks.t3Bridge.onStateChange(() => {
+        if (this.disposed) return;
+        if (this.t3ThreadId) {
+          const summary = this.hooks.t3Bridge?.getThreadSummary(
+            this.t3ThreadId,
+            this.workspaceRoots(),
+          );
+          if (summary) this.t3ThreadTitle = summary.title;
+        }
+        this.syncSessionEntity();
+      });
+      if (persisted?.t3ThreadId) {
+        this.attachT3ThreadInternal(persisted.t3ThreadId, false);
+      }
+    }
   }
 
   private startWatching(): void {
@@ -890,6 +931,11 @@ export class SessionController {
       await this.declineSuggestions(request.declined);
     }
 
+    if (this.t3ThreadId && this.hooks.t3Bridge) {
+      await this.pushPromptToT3(request);
+      return;
+    }
+
     if (this.acpSession && this.acpStatus === "connecting") {
       throw new Error("ACP agent is still connecting. Wait a moment and try again.");
     }
@@ -934,6 +980,14 @@ export class SessionController {
   }
 
   async cancelPrompt(requestId?: string): Promise<void> {
+    if (
+      this.t3ThreadId &&
+      this.hooks.t3Bridge &&
+      (this.t3Status === "running" || this.t3Status === "waiting")
+    ) {
+      await this.hooks.t3Bridge.cancelTurn(this.t3ThreadId);
+      return;
+    }
     if (this.acpSession && this.acpStatus === "running") {
       await this.acpSession.cancelTurn();
       return;
@@ -951,7 +1005,8 @@ export class SessionController {
     includeContent: boolean,
     signal?: AbortSignal,
   ): Promise<FeedbackResult> {
-    const clampedSec = Math.max(1, Math.min(600, timeoutSeconds || 60));
+    // Allow up to 30 minutes (1800s); default to 30 minutes unless caller overrides.
+    const clampedSec = Math.max(1, Math.min(1800, timeoutSeconds || 1800));
     return new Promise<FeedbackResult>((resolve, reject) => {
       if (signal?.aborted) {
         reject(new Error("Wait cancelled."));
@@ -1002,16 +1057,255 @@ export class SessionController {
   }
 
   // -------------------------------------------------------------------------
+  // T3 Code Local Thread Integration (Zero-Polling Live Mirror + Push)
+  // -------------------------------------------------------------------------
+
+  get attachedT3ThreadId(): string | null {
+    return this.t3ThreadId;
+  }
+
+  async attachT3Thread(threadId: string): Promise<{ threadId: string; title: string }> {
+    const cleanId = threadId.trim();
+    if (!cleanId) throw new Error("T3 threadId must be non-empty.");
+    if (!this.hooks.t3Bridge) {
+      throw new Error("Local T3 Code bridge is not available.");
+    }
+    this.disconnectAcpInternal();
+    this.attachT3ThreadInternal(cleanId, true);
+    await this.savePersisted();
+    return {
+      threadId: cleanId,
+      title: this.t3ThreadTitle ?? cleanId,
+    };
+  }
+
+  async detachT3Thread(): Promise<void> {
+    this.detachT3Internal();
+    await this.savePersisted();
+  }
+
+  dismissT3Suggestion(): void {
+    if (this.t3SuggestedThread) {
+      this.t3DismissedSuggestedId = this.t3SuggestedThread.threadId;
+      this.t3SuggestedThread = null;
+      this.syncSessionEntity();
+    }
+  }
+
+  /**
+   * Called when an external MCP tool mutates this session without an attached
+   * T3 thread or ACP agent. If exactly one workspace T3 thread is running,
+   * surfaces a 1-click attach suggestion banner in the chat pane.
+   */
+  notifyExternalMcpActivity(): void {
+    if (this.t3ThreadId || this.acpSession || !this.hooks.t3Bridge) return;
+    const candidate = this.hooks.t3Bridge.findSingleRunningWorkspaceThread(
+      this.workspaceRoots(),
+    );
+    if (!candidate || candidate.threadId === this.t3DismissedSuggestedId) return;
+    if (this.t3SuggestedThread?.threadId === candidate.threadId) return;
+    this.t3SuggestedThread = candidate;
+    this.syncSessionEntity();
+  }
+
+  private attachT3ThreadInternal(threadId: string, persistNeeded: boolean): void {
+    void persistNeeded;
+    const bridge = this.hooks.t3Bridge;
+    if (!bridge) return;
+    this.t3UnsubThread?.();
+    this.t3UnsubThread = null;
+    this.clearT3MessagesAndPermissions();
+
+    const summary = bridge.getThreadSummary(threadId, this.workspaceRoots());
+    this.t3ThreadId = threadId;
+    this.t3ThreadTitle = summary?.title ?? threadId;
+    this.t3Status = bridge.isConnected ? "attached" : "connecting";
+    this.t3Error = null;
+    this.t3ContextHeaderSent = false;
+    this.t3SuggestedThread = null;
+    this.recomputeAgentState();
+
+    this.t3UnsubThread = bridge.subscribeThread(threadId, {
+      onUpdate: (update) => {
+        if (this.disposed || this.t3ThreadId !== threadId) return;
+        this.applyT3StreamUpdate(update);
+      },
+    });
+  }
+
+  private detachT3Internal(): void {
+    this.t3UnsubThread?.();
+    this.t3UnsubThread = null;
+    this.t3ThreadId = null;
+    this.t3ThreadTitle = null;
+    this.t3Status = "disconnected";
+    this.t3Error = null;
+    this.t3ContextHeaderSent = false;
+    this.clearT3MessagesAndPermissions();
+    this.recomputeAgentState();
+  }
+
+  private clearT3MessagesAndPermissions(): void {
+    const deletes: Change[] = [];
+    for (const msg of [...this.store.find({ type: ChatMessageEntity })] as ChatMessageEntity[]) {
+      if (msg.source === "t3") deletes.push(Change.delete(msg));
+    }
+    for (const perm of [...this.store.find({ type: PermissionRequestEntity })] as PermissionRequestEntity[]) {
+      if (perm.id.startsWith("perm:t3:")) deletes.push(Change.delete(perm));
+    }
+    if (deletes.length) {
+      this.store.applyDelta(Delta.fromChanges(deletes));
+    }
+  }
+
+  private applyT3StreamUpdate(update: T3ThreadStreamUpdate): void {
+    this.t3ThreadTitle = update.title || this.t3ThreadId;
+    this.t3Status = update.status;
+    this.t3Error = update.error;
+
+    const changes: Change[] = [];
+    const desiredMsgIds = new Set<string>();
+    const baseRank = 10_000;
+    update.messages.forEach((m, idx) => {
+      desiredMsgIds.add(m.id);
+      const next = new ChatMessageEntity({
+        id: m.id,
+        parent_id: this.rootEntityId,
+        role: m.role,
+        source: "t3",
+        revision: m.id,
+        rank: baseRank + idx,
+        parts_json: JSON.stringify(m.parts),
+        status: m.status,
+        created_at: m.createdAt,
+      });
+      const existing = this.store.findOne({ id: m.id }) as
+        | ChatMessageEntity
+        | undefined;
+      if (!existing) {
+        changes.push(Change.create(next));
+      } else if (
+        existing._data.parts_json !== next._data.parts_json ||
+        existing._data.status !== next._data.status ||
+        existing._data.rank !== next._data.rank
+      ) {
+        changes.push(Change.update(existing, next));
+      }
+    });
+    for (const old of [...this.store.find({ type: ChatMessageEntity })] as ChatMessageEntity[]) {
+      if (old.source === "t3" && !desiredMsgIds.has(old.id)) {
+        changes.push(Change.delete(old));
+      }
+    }
+
+    // Reconcile pending T3 permissions
+    const desiredPermIds = new Set<string>();
+    for (const perm of update.permissions) {
+      const entityId = `perm:t3:${perm.requestId}`;
+      desiredPermIds.add(entityId);
+      const next = new PermissionRequestEntity({
+        id: entityId,
+        parent_id: this.rootEntityId,
+        title: perm.title,
+        tool_kind: perm.toolKind,
+        raw_input_json: JSON.stringify(perm.rawInput ?? null),
+        options_json: JSON.stringify(perm.options),
+        status: "pending",
+        created_at: new Date().toISOString(),
+      });
+      const existing = this.store.findOne({ id: entityId }) as
+        | PermissionRequestEntity
+        | undefined;
+      if (!existing) {
+        changes.push(Change.create(next));
+      } else if (existing._data.title !== next._data.title) {
+        changes.push(Change.update(existing, next));
+      }
+    }
+    for (const old of [...this.store.find({ type: PermissionRequestEntity })] as PermissionRequestEntity[]) {
+      if (old.id.startsWith("perm:t3:") && !desiredPermIds.has(old.id)) {
+        changes.push(Change.delete(old));
+      }
+    }
+
+    if (changes.length) {
+      this.store.applyDelta(Delta.fromChanges(changes));
+    }
+    this.recomputeAgentState();
+  }
+
+  private async pushPromptToT3(request: ReaderRequest): Promise<void> {
+    const bridge = this.hooks.t3Bridge;
+    const threadId = this.t3ThreadId;
+    if (!bridge || !threadId) {
+      throw new Error("No T3 thread attached.");
+    }
+    const outdated = this.collectOutdatedBlocks();
+    if (outdated.length) {
+      this.eventStream.push({ type: "blocks.outdated", blocks: outdated });
+    }
+    this.eventStream.push({
+      type: "reader.request",
+      ...(request.text && { text: request.text }),
+      ...(request.selection && {
+        selection: {
+          text: request.selection.text,
+          source: request.selection.source,
+        },
+      }),
+      ...(request.selected && { selected: request.selected }),
+    });
+    const events = this.eventStream.flush();
+    const promptText = formatReviewPromptForT3({
+      sessionName: this.name,
+      documentPath: this.documentPath,
+      events,
+      userText: request.text,
+      includeContextHeader: !this.t3ContextHeaderSent,
+    });
+    await bridge.sendPrompt(threadId, promptText);
+    this.t3ContextHeaderSent = true;
+    await this.savePersisted();
+  }
+
+  // -------------------------------------------------------------------------
   // ACP Lifecycle (Serialized, Identity-Gated, Zero Permission Collisions)
   // -------------------------------------------------------------------------
 
+  async refreshAcpPresets(): Promise<void> {
+    this.acpPresets = await this.hooks.getAcpPresets();
+    this.syncSessionEntity();
+  }
+
   async connectAcp(
     agentId: string,
-    customTarget?:
+    targetOrOpts?:
       | import("@agentclientprotocol/sdk").Stream
-      | import("@agentclientprotocol/sdk").AgentApp,
+      | import("@agentclientprotocol/sdk").AgentApp
+      | {
+          sessionId?: string;
+          customTarget?:
+            | import("@agentclientprotocol/sdk").Stream
+            | import("@agentclientprotocol/sdk").AgentApp;
+        },
   ): Promise<string> {
+    const isOptsObj =
+      targetOrOpts &&
+      typeof targetOrOpts === "object" &&
+      !("writable" in targetOrOpts) &&
+      !("connect" in targetOrOpts);
+    const customTarget = isOptsObj
+      ? (targetOrOpts as { customTarget?: import("@agentclientprotocol/sdk").Stream | import("@agentclientprotocol/sdk").AgentApp }).customTarget
+      : (targetOrOpts as
+          | import("@agentclientprotocol/sdk").Stream
+          | import("@agentclientprotocol/sdk").AgentApp
+          | undefined);
+    const requestedSessionId = isOptsObj
+      ? (targetOrOpts as { sessionId?: string }).sessionId
+      : undefined;
+
     return this.enqueueAcp(async () => {
+      this.detachT3Internal();
       this.disconnectAcpInternal();
       this.acpPresets = await this.hooks.getAcpPresets();
       const preset =
@@ -1020,7 +1314,7 @@ export class SessionController {
           ? { id: agentId, label: agentId, command: agentId, args: [] }
           : undefined);
       if (!preset) {
-        throw new Error(`Unknown ACP agent preset: ${agentId}`);
+        throw new Error(`Unknown ACP agent endpoint: ${agentId}`);
       }
 
       this.acpPreset = preset;
@@ -1032,12 +1326,19 @@ export class SessionController {
       let clientRef: AcpClientSession | null = null;
       const isCurrent = () => clientRef !== null && this.acpSession === clientRef;
 
+      const resumeId =
+        requestedSessionId ??
+        (this.acpSavedBinding?.agentId === agentId
+          ? this.acpSavedBinding.sessionId
+          : undefined);
+
       const client = new AcpClientSession({
         preset,
         cwd,
         mcpUrl,
         reviewSessionName: this.name,
         documentPath: this.documentPath,
+        sessionId: resumeId,
         customTarget,
         callbacks: {
           onStatusChange: (status, error) => {
@@ -1046,11 +1347,15 @@ export class SessionController {
             this.acpError = error ?? null;
             this.recomputeAgentState();
           },
-          onSessionReady: () => {
+          onSessionReady: (sessionId) => {
             if (!isCurrent()) return;
-            this.store.applyDelta(
-              Delta.fromChanges([this.sessionUpdateChange()]),
-            );
+            this.acpSavedBinding = { agentId: preset.id, sessionId };
+            this.syncSessionEntity();
+            void this.savePersisted();
+          },
+          onUserTextChunk: (text) => {
+            if (!isCurrent()) return;
+            this.appendReplayedAcpUserText(text);
           },
           onAssistantTextChunk: (text) => {
             if (!isCurrent()) return;
@@ -1084,9 +1389,27 @@ export class SessionController {
     });
   }
 
+  private appendReplayedAcpUserText(text: string): void {
+    const id = `chat:acp-replay-${crypto.randomUUID()}`;
+    const ent = new ChatMessageEntity({
+      id,
+      parent_id: this.rootEntityId,
+      role: "user",
+      source: "acp",
+      revision: id,
+      rank: this.nextChatRank++,
+      parts_json: JSON.stringify([{ type: "text", text }]),
+      status: "complete",
+      created_at: new Date().toISOString(),
+    });
+    this.store.applyDelta(Delta.fromChanges([Change.create(ent)]));
+  }
+
   async disconnectAcp(): Promise<void> {
     return this.enqueueAcp(async () => {
+      this.acpSavedBinding = null;
       this.disconnectAcpInternal();
+      await this.savePersisted();
     });
   }
 
@@ -1104,6 +1427,13 @@ export class SessionController {
   }
 
   resolvePermission(requestId: string, optionId: string | null): void {
+    if (requestId.startsWith("perm:t3:") && this.t3ThreadId && this.hooks.t3Bridge) {
+      const rawId = requestId.slice("perm:t3:".length);
+      void this.hooks.t3Bridge
+        .resolvePermission(this.t3ThreadId, rawId, optionId === "accept")
+        .catch(() => {});
+      return;
+    }
     this.acpSession?.resolvePermission(requestId, optionId);
   }
 
@@ -1434,8 +1764,27 @@ export class SessionController {
       waiter.reject(new Error("Session closed."));
     }
     this.waiters.clear();
+    this.t3UnsubShell?.();
+    this.t3UnsubShell = null;
+    this.t3UnsubThread?.();
+    this.t3UnsubThread = null;
     this.disconnectAcpInternal();
     this.bridge.dispose();
+  }
+
+  private workspaceRoots(): string[] {
+    return (
+      this.hooks.getWorkspaceRoots?.() ?? [
+        this.hooks.getWorkspaceCwd(this.documentPath),
+      ]
+    );
+  }
+
+  private syncSessionEntity(): void {
+    const existing = this.store.findOne({ id: this.rootEntityId });
+    if (existing) {
+      this.store.applyDelta(Delta.fromChanges([this.sessionUpdateChange()]));
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1483,6 +1832,10 @@ export class SessionController {
   }
 
   private buildSessionEntity(): ReviewSession {
+    const t3Connected = Boolean(this.hooks.t3Bridge?.isConnected);
+    const t3Threads = this.hooks.t3Bridge
+      ? this.hooks.t3Bridge.listThreads(this.workspaceRoots())
+      : [];
     return new ReviewSession({
       id: this.rootEntityId,
       parent_id: "",
@@ -1501,6 +1854,15 @@ export class SessionController {
       acp_status: this.acpStatus,
       acp_error: this.acpError,
       acp_presets_json: JSON.stringify(this.acpPresets),
+      t3_connected: t3Connected,
+      t3_thread_id: this.t3ThreadId,
+      t3_thread_title: this.t3ThreadTitle,
+      t3_status: this.t3Status,
+      t3_error: this.t3Error,
+      t3_threads_json: JSON.stringify(t3Threads),
+      t3_suggested_thread_json: this.t3SuggestedThread
+        ? JSON.stringify(this.t3SuggestedThread)
+        : null,
       pending_request_json: this.pendingRequest
         ? JSON.stringify(this.pendingRequest)
         : null,
@@ -1862,6 +2224,16 @@ export class SessionController {
   }
 
   private recomputeAgentState(): void {
+    if (this.t3ThreadId) {
+      if (this.t3Status === "waiting") {
+        this.setAgentState("t3-waiting");
+      } else if (this.t3Status === "running") {
+        this.setAgentState("t3-running");
+      } else {
+        this.setAgentState("t3-idle");
+      }
+      return;
+    }
     if (this.acpStatus === "running") {
       this.setAgentState("acp-running");
     } else if (this.acpStatus === "ready") {
@@ -1891,6 +2263,7 @@ export class SessionController {
       const chatMessages = (
         [...this.store.find({ type: ChatMessageEntity })] as ChatMessageEntity[]
       )
+        .filter((m) => m.source !== "t3")
         .sort((a, b) => a.rank - b.rank)
         .slice(-80)
         .map((m) => ({
@@ -1919,6 +2292,8 @@ export class SessionController {
         ...(this.latestComment && { comment: this.latestComment }),
         chat: chatMessages,
         pinned: this.pinned,
+        ...(this.t3ThreadId && { t3ThreadId: this.t3ThreadId }),
+        ...(this.acpSavedBinding && { acpBinding: this.acpSavedBinding }),
       };
 
       const tmp = `${this.storePath}.${crypto.randomUUID()}.tmp`;
