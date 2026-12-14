@@ -341,9 +341,18 @@ export class ReviewReplicaStore {
     this.lastSeq = msg.seq;
     // Clear existing entities via a clean delete + create delta so projection stays authoritative.
     const deletes = [...this.store.find({})].map((ent) => Change.delete(ent));
-    const creates = msg.entities.map((rec) =>
-      Change.create(loadFromDict(rec.data as any)),
-    );
+    const creates: Change[] = [];
+    const seenIds = new Set<string>();
+    for (const rec of msg.entities) {
+      try {
+        const entity = loadFromDict(rec.data as any);
+        if (seenIds.has(entity.id)) continue;
+        seenIds.add(entity.id);
+        creates.push(Change.create(entity));
+      } catch (err) {
+        console.warn("[PametReview] Skipping malformed snapshot entity:", err);
+      }
+    }
     if (deletes.length) {
       this.store.applyDelta(Delta.fromChanges(deletes));
     }

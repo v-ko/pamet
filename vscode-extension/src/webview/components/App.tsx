@@ -51,6 +51,18 @@ export const App: React.FC<AppProps> = observer(
         <div className="pr-loading-shell">
           <div className="pr-loading-spinner" />
           <span>Syncing review session…</span>
+          {local.statusError && (
+            <span className="pr-status-error" role="alert">
+              {local.statusError}
+            </span>
+          )}
+          <button
+            type="button"
+            className="pr-btn pr-btn-sm"
+            onClick={() => void host.call({ command: "ready" }).catch(() => {})}
+          >
+            Retry
+          </button>
         </div>
       );
     }

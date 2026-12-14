@@ -89,20 +89,43 @@ export class HostClient {
     this.deltaHandler = handlers.onDelta;
   }
 
-  call<T = unknown>(payload: WebviewCommandPayload): Promise<T> {
+  call<T = unknown>(
+    payload: WebviewCommandPayload,
+    opts?: { timeoutMs?: number },
+  ): Promise<T> {
     if (!this.vscode) {
       return Promise.reject(new Error("VS Code webview API unavailable."));
     }
     const call = ++this.callSeq;
     const plainPayload = cloneForPostMessage(payload);
     return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
       this.pending.set(call, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
+        resolve: (value) => {
+          cleanup();
+          resolve(value as T);
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
       });
+      if (opts?.timeoutMs && opts.timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!this.pending.delete(call)) return;
+          reject(new Error(`Host command '${payload.command}' timed out.`));
+        }, opts.timeoutMs);
+      }
       try {
         this.vscode!.postMessage({ type: "command", call, payload: plainPayload });
       } catch (err) {
+        cleanup();
         this.pending.delete(call);
         reject(err instanceof Error ? err : new Error(String(err)));
       }

@@ -586,6 +586,15 @@ export class ReviewHost implements vscode.Disposable {
     return null;
   }
 
+  private webviewResourceRoots(): vscode.Uri[] {
+    return [
+      this.vscodeApi.Uri.file(
+        path.join(this.context.extensionPath, "dist", "webview"),
+      ),
+      ...(this.vscodeApi.workspace.workspaceFolders ?? []).map((f) => f.uri),
+    ];
+  }
+
   private openPanelForSession(controller: SessionController): void {
     const existing = this.panels.get(controller.name);
     if (existing) {
@@ -599,22 +608,15 @@ export class ReviewHost implements vscode.Disposable {
       }
     }
 
-    const roots = [
-      this.vscodeApi.Uri.file(
-        path.join(this.context.extensionPath, "dist", "webview"),
-      ),
-      ...(this.vscodeApi.workspace.workspaceFolders ?? []).map((f) => f.uri),
-    ];
-
     const panel = this.vscodeApi.window.createWebviewPanel(
       VIEW_TYPE,
       `Review: ${path.basename(controller.docPath)}`,
-      this.vscodeApi.ViewColumn.Beside,
+      this.vscodeApi.ViewColumn.Active,
       {
         enableScripts: true,
         retainContextWhenHidden: true,
         enableFindWidget: true,
-        localResourceRoots: roots,
+        localResourceRoots: this.webviewResourceRoots(),
       },
     );
 
@@ -646,7 +648,12 @@ export class ReviewHost implements vscode.Disposable {
     try {
       panel.onDidDispose(cleanup);
       panel.title = `Review: ${path.basename(controller.docPath)}`;
-      panel.webview.html = this.buildWebviewHtml(panel.webview, name);
+      // Ensure restored/deserialized panels always have up-to-date script & resource roots
+      // before assigning HTML, otherwise webview.js can fail to load after reloads/upgrades.
+      panel.webview.options = {
+        enableScripts: true,
+        localResourceRoots: this.webviewResourceRoots(),
+      };
 
       const transport = {
         postMessage: (msg: HostToWebviewMessage) => {
@@ -662,12 +669,12 @@ export class ReviewHost implements vscode.Disposable {
         },
       };
 
-      // Clean up any previous panel registration for this session before replacing.
+      // Clean up any previous panel registration for this session before replacing,
+      // and register message/state listeners BEFORE setting webview.html so an
+      // early `ready` handshake from the webview can never be dropped.
       this.detachPanel(name);
       this.panels.set(name, panel);
       this.activeSessionName = name;
-      detach = controller.attachWebview(transport);
-      this.panelDetachers.set(name, detach);
 
       msgSub = panel.webview.onDidReceiveMessage(async (raw: unknown) => {
         if (disposed || !isWebviewCommandMessage(raw)) return;
@@ -697,6 +704,11 @@ export class ReviewHost implements vscode.Disposable {
       viewStateSub = panel.onDidChangeViewState(() => {
         if (!disposed && panel.active) this.activeSessionName = name;
       });
+
+      detach = controller.attachWebview(transport);
+      this.panelDetachers.set(name, detach);
+
+      panel.webview.html = this.buildWebviewHtml(panel.webview, name);
 
       // Refresh local assets now that a live webview panel exists to convert workspace URIs!
       void controller.refreshLiveBlocks();
@@ -754,7 +766,7 @@ export class ReviewHost implements vscode.Disposable {
         );
         await this.vscodeApi.window.showTextDocument(doc, {
           preview: false,
-          viewColumn: this.vscodeApi.ViewColumn.One,
+          viewColumn: panel.viewColumn ?? this.vscodeApi.ViewColumn.Active,
         });
         return { ok: true };
       }
@@ -777,6 +789,7 @@ export class ReviewHost implements vscode.Disposable {
           payload.blockId,
           payload.targetId,
           "source",
+          panel.viewColumn,
         );
         return { ok: true };
 
@@ -786,6 +799,7 @@ export class ReviewHost implements vscode.Disposable {
           payload.blockId,
           payload.targetId,
           "diff",
+          panel.viewColumn,
         );
         return { ok: true };
 
@@ -795,11 +809,12 @@ export class ReviewHost implements vscode.Disposable {
           payload.blockId,
           payload.side,
           payload.line,
+          panel.viewColumn,
         );
         return { ok: true };
 
       case "openLink":
-        await this.openLink(controller.docPath, payload.href);
+        await this.openLink(controller.docPath, payload.href, panel.viewColumn);
         return { ok: true };
 
       case "connectAcp": {
@@ -863,6 +878,7 @@ export class ReviewHost implements vscode.Disposable {
     blockId: string,
     targetId: string,
     mode: "source" | "diff",
+    viewColumn?: vscode.ViewColumn,
   ): Promise<void> {
     const found = controller.findBlockTarget(blockId, targetId);
     if (!found?.block.root || !found.block.ref) return;
@@ -879,6 +895,7 @@ export class ReviewHost implements vscode.Disposable {
       found.block.diff?.head ?? null,
       mode,
       line,
+      viewColumn,
     );
   }
 
@@ -887,6 +904,7 @@ export class ReviewHost implements vscode.Disposable {
     blockId: string,
     side: "old" | "new",
     line: number,
+    viewColumn?: vscode.ViewColumn,
   ): Promise<void> {
     const block = controller.parsedBlocks.find((b) => b.ref?.id === blockId);
     if (!block?.root || !block.ref) return;
@@ -896,6 +914,7 @@ export class ReviewHost implements vscode.Disposable {
       block.diff?.head ?? null,
       side === "old" ? "diff" : "source",
       line,
+      viewColumn,
     );
   }
 
@@ -905,16 +924,18 @@ export class ReviewHost implements vscode.Disposable {
     head: string | null,
     mode: "source" | "diff",
     line: number,
+    viewColumn?: vscode.ViewColumn,
   ): Promise<void> {
     const fullPath = path.join(root, file);
     const workingUri = this.vscodeApi.Uri.file(fullPath);
     const pos = new this.vscodeApi.Position(Math.max(0, line - 1), 0);
     const selection = new this.vscodeApi.Range(pos, pos);
+    const targetColumn = viewColumn ?? this.vscodeApi.ViewColumn.Active;
 
     if (mode === "source") {
       const doc = await this.vscodeApi.workspace.openTextDocument(workingUri);
       const editor = await this.vscodeApi.window.showTextDocument(doc, {
-        viewColumn: this.vscodeApi.ViewColumn.One,
+        viewColumn: targetColumn,
         selection,
         preview: true,
       });
@@ -934,14 +955,18 @@ export class ReviewHost implements vscode.Disposable {
       workingUri,
       `${file} (HEAD ↔ Working)`,
       {
-        viewColumn: this.vscodeApi.ViewColumn.One,
+        viewColumn: targetColumn,
         selection,
         preview: true,
       },
     );
   }
 
-  private async openLink(docPath: string, href: string): Promise<void> {
+  private async openLink(
+    docPath: string,
+    href: string,
+    viewColumn?: vscode.ViewColumn,
+  ): Promise<void> {
     const trimmed = href.trim();
     if (/^(?:https?:|mailto:)/i.test(trimmed)) {
       await this.vscodeApi.env.openExternal(
@@ -980,7 +1005,7 @@ export class ReviewHost implements vscode.Disposable {
     const line = Math.max(0, (lineNum ?? 1) - 1);
     const range = new this.vscodeApi.Range(line, 0, line, 0);
     await this.vscodeApi.window.showTextDocument(doc, {
-      viewColumn: this.vscodeApi.ViewColumn.One,
+      viewColumn: viewColumn ?? this.vscodeApi.ViewColumn.Active,
       selection: range,
     });
   }
@@ -1004,9 +1029,28 @@ export class ReviewHost implements vscode.Disposable {
   ): Promise<string | undefined> {
     const uri = this.vscodeApi.Uri.file(path.join(diff.root, diff.file));
     const line = Math.max(0, target.workingLine - 1);
-    const symbols = await this.vscodeApi.commands.executeCommand<
-      Array<vscode.DocumentSymbol | vscode.SymbolInformation>
-    >("vscode.executeDocumentSymbolProvider", uri);
+    // Bound symbol lookup so booting language servers at VS Code startup
+    // can never block session initialization or panel deserialization.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let symbols:
+      | Array<vscode.DocumentSymbol | vscode.SymbolInformation>
+      | undefined;
+    try {
+      symbols = await Promise.race([
+        Promise.resolve(
+          this.vscodeApi.commands.executeCommand<
+            Array<vscode.DocumentSymbol | vscode.SymbolInformation>
+          >("vscode.executeDocumentSymbolProvider", uri),
+        ),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), 1200);
+        }),
+      ]);
+    } catch {
+      return undefined;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     if (!symbols?.length) return undefined;
 
     const findDeepest = (

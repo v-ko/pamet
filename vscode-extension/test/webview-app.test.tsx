@@ -131,6 +131,10 @@ describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards 
             created_at: new Date().toISOString(),
           },
         },
+      {
+        typeName: "UnknownCorruptEntity",
+        data: { id: "bad-1", type_name: "DoesNotExist" },
+      },
       ],
     });
 
