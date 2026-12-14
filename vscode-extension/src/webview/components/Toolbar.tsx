@@ -65,44 +65,24 @@ export const Toolbar: React.FC<ToolbarProps> = observer(
     })();
 
     return (
-      <header className="pr-toolbar">
-        <div className="pr-toolbar-left">
-          <span className="pr-brand">Pamet Review</span>
-          <span className="pr-doc-name" title={session.data.document_uri}>
-            {session.data.document_name}
-          </span>
-          {doc?.data.dirty && (
-            <span
-              className="pr-dirty-pill"
-              title="This Markdown file has unsaved edits in the VS Code editor"
-            >
-              Unsaved
+      <div className="pr-toolbar-wrap">
+        <header className="pr-toolbar">
+          <div className="pr-toolbar-left">
+            <span className="pr-brand">Pamet Review</span>
+            <span className="pr-doc-name" title={session.data.document_uri}>
+              {session.data.document_name}
             </span>
-          )}
-        </div>
-
-        <div className="pr-toolbar-center">
-          {local.statusError && (
-            <span className="pr-status-error" role="alert">
-              {local.statusError}
-              <button
-                type="button"
-                className="pr-dismiss-btn"
-                onClick={() => reviewActions.setError(local, null)}
-                aria-label="Dismiss error"
+            {doc?.data.dirty && (
+              <span
+                className="pr-dirty-pill"
+                title="This Markdown file has unsaved edits in the VS Code editor"
               >
-                ×
-              </button>
-            </span>
-          )}
-          {!local.statusError && session.data.acp_error && (
-            <span className="pr-status-error" title={session.data.acp_error}>
-              ACP: {session.data.acp_error}
-            </span>
-          )}
-        </div>
+                Unsaved
+              </span>
+            )}
+          </div>
 
-        <div className="pr-toolbar-right">
+          <div className="pr-toolbar-right">
           {/* Undo / Redo reversible SivKit text_edit deltas */}
           <div className="pr-btn-group">
             <button
@@ -223,7 +203,25 @@ export const Toolbar: React.FC<ToolbarProps> = observer(
             Open file
           </button>
         </div>
-      </header>
+        </header>
+        {(local.statusError || session.data.acp_error) && (
+          <div className="pr-error-banner" role="alert">
+            <span className="pr-error-banner-text">
+              {local.statusError ?? `ACP: ${session.data.acp_error}`}
+            </span>
+            {local.statusError && (
+              <button
+                type="button"
+                className="pr-dismiss-btn"
+                onClick={() => reviewActions.setError(local, null)}
+                aria-label="Dismiss error"
+              >
+                ×
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     );
   },
 );

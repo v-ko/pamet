@@ -52,6 +52,11 @@ body,
 }
 
 /* Toolbar (Pamet-refined chrome) */
+.pr-toolbar-wrap {
+  flex-shrink: 0;
+  z-index: 20;
+}
+
 .pr-toolbar {
   display: flex;
   align-items: center;
@@ -61,8 +66,6 @@ body,
   min-height: 40px;
   background: var(--pr-surface);
   border-bottom: 1px solid var(--pr-border);
-  flex-shrink: 0;
-  z-index: 20;
 }
 
 .pr-toolbar-left,
@@ -74,11 +77,21 @@ body,
   gap: 6px;
 }
 
-.pr-toolbar-center {
-  flex: 1;
-  min-width: 0;
+.pr-error-banner {
   display: flex;
-  justify-content: center;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--pr-danger);
+  background: var(--pr-danger-bg);
+  border-bottom: 1px solid var(--pr-border);
+}
+
+.pr-error-banner-text {
+  word-break: break-word;
 }
 
 .pr-brand {
