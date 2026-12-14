@@ -186,6 +186,15 @@ describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards 
     fireEvent.keyDown(splitDot, { key: "ArrowRight" });
     expect(local.documentWidthPct).toBe(62);
 
+    // Collapsing Agent Chat hides the chat body but keeps the prompt composer visible
+    fireEvent.click(screen.getByRole("button", { name: /Agent Chat/i }));
+    expect(local.chatCollapsed).toBe(true);
+    expect(document.querySelector(".pr-chat-body")).toBeNull();
+    expect(document.querySelector(".pr-prompt-input")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Agent Chat/i }));
+    expect(local.chatCollapsed).toBe(false);
+    expect(document.querySelector(".pr-chat-body")).toBeTruthy();
+
     // Suggestion card renders with note and inspectable reversible delta (Δ)
     expect(screen.getByText("Reflect SivKit rewrite")).toBeTruthy();
     fireEvent.click(screen.getByTitle(/Inspect compiled reversible/i));

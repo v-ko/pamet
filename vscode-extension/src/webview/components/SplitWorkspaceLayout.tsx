@@ -4,7 +4,7 @@
  * Secondary Top (Suggestions) / Secondary Bottom (Chat/Comment).
  */
 
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { AnchorRegistry } from "@shared/view-bridge/AnchorRegistry";
 
 export interface SplitWorkspaceLayoutProps {
@@ -138,6 +138,10 @@ export const SplitWorkspaceLayout: React.FC<SplitWorkspaceLayoutProps> = ({
     [handleColKeyDown, handleRowKeyDown],
   );
 
+  useEffect(() => {
+    anchorRegistry.notifyLayoutChanged();
+  }, [chatCollapsed, anchorRegistry]);
+
   return (
     <div
       ref={containerRef}
@@ -145,7 +149,7 @@ export const SplitWorkspaceLayout: React.FC<SplitWorkspaceLayoutProps> = ({
       style={
         {
           "--doc-width": `${documentWidthPct}%`,
-          "--chat-height": chatCollapsed ? "40px" : `${chatHeightPx}px`,
+          "--chat-height": `${chatHeightPx}px`,
         } as React.CSSProperties
       }
     >

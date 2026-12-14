@@ -343,7 +343,11 @@ body,
 }
 
 .pr-sidebar-bottom.collapsed {
-  height: 36px;
+  height: auto;
+}
+
+.pr-sidebar-bottom.collapsed .pr-chat-pane {
+  height: auto;
 }
 
 .pr-split-dot {
@@ -645,7 +649,7 @@ mark.pr-mark.added {
   border: 1px solid var(--pr-border);
   border-radius: var(--pr-radius-sm);
   background: var(--pr-surface);
-  overflow: hidden;
+  overflow: clip;
   box-shadow: var(--pr-shadow-sm);
 }
 
@@ -658,6 +662,9 @@ mark.pr-mark.added {
 }
 
 .pr-diff-header {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1032,13 +1039,23 @@ mark.pr-mark.added {
 
 .pr-card-actions {
   position: sticky;
-  bottom: 0;
+  bottom: 10px;
+  z-index: 4;
   display: flex;
   justify-content: flex-end;
   gap: 6px;
   margin-top: 10px;
-  padding-top: 8px;
-  background: linear-gradient(transparent, var(--pr-bg) 35%);
+  pointer-events: none;
+}
+
+.pr-card-actions button {
+  pointer-events: auto;
+  box-shadow: var(--pr-shadow-sm);
+}
+
+.pr-card-actions .pr-btn-ghost {
+  background: var(--pr-bg);
+  border-color: var(--pr-border);
 }
 
 /* Chat & Comment Pane */

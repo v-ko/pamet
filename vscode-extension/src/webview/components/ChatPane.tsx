@@ -163,8 +163,7 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
         </div>
 
         {!local.chatCollapsed && (
-          <>
-            <div ref={replyRef} className="pr-chat-body">
+          <div ref={replyRef} className="pr-chat-body">
               {suggestedT3 && !isT3Attached && (
                 <div className="pr-t3-suggest-banner">
                   <span>
@@ -270,9 +269,10 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
               ) : (
                 <div className="pr-chat-empty">No agent reply yet.</div>
               )}
-            </div>
+          </div>
+        )}
 
-            <div className="pr-composer">
+        <div className="pr-composer">
               {(local.selectionQuote ||
                 local.selectedSuggestionId ||
                 local.declinedIds.length > 0) && (
@@ -377,8 +377,6 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
                 </div>
               </div>
             </div>
-          </>
-        )}
       </section>
     );
   },
