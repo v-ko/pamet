@@ -64,3 +64,6 @@ venv/
 
 # Local planning documents and assets
 /planning-docs/
+
+# Local untracked plans & Guided Review walkthroughs
+/reviews/
