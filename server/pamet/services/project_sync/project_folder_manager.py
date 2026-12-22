@@ -46,6 +46,8 @@ from pamet.storage.migrations.manager import MigrationManager
 from pamet.storage.pamet_in_memory_store import PametInMemoryStore
 from pamet.storage.project_walk import (
     IGNORED_DIRS,
+    has_nested_project_ancestor,
+    is_nested_project_dir,
     iter_canvas_paths,
     matches_exclude,
     walk_project,
@@ -226,7 +228,9 @@ class ProjectFolderManager:
     def _is_dir_allowed(self, name: str, rel_dir: str) -> bool:
         if is_metadata_path(rel_dir) or name in IGNORED_DIRS:
             return False
-        return not matches_exclude(name, rel_dir, self._exclude_patterns)
+        if matches_exclude(name, rel_dir, self._exclude_patterns):
+            return False
+        return not is_nested_project_dir(self.repo_root / rel_dir)
 
     def _is_canvas_file_allowed(self, rel_path: str) -> bool:
         if is_metadata_path(rel_path):
@@ -529,6 +533,10 @@ class ProjectFolderManager:
             if page.id not in touched_page_ids:
                 continue
             check_page_path(page.path, self._exclude_patterns)
+            if has_nested_project_ancestor(self.repo_root, page.path):
+                raise SaveRejected(
+                    f"Page path is inside a nested Pamet project: {page.path!r}"
+                )
             if path_counts[canonical_key(page.path)] > 1:
                 raise SaveRejected(f"Two pages would share the path {page.path!r}")
 
@@ -558,6 +566,10 @@ class ProjectFolderManager:
                     proposed_paths[change.entity_id] = forward["path"]
         for page_id, rel in proposed_paths.items():
             check_page_path(rel, self._exclude_patterns)
+            if has_nested_project_ancestor(self.repo_root, rel):
+                raise SaveRejected(
+                    f"Page path is inside a nested Pamet project: {rel!r}"
+                )
             final_paths_by_page[page_id] = rel
         # Compare final destinations using portable, case-insensitive path keys.
         path_counts = Counter(

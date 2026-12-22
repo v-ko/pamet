@@ -15,7 +15,33 @@ from pamet.services.constants import CANVAS_FILE_EXT, MAX_WALK_ENTRIES
 from pamet.storage.content_paths import is_metadata_path
 from pamet.storage.migrations.manager import MIGRATION_BACKUP_DIR_NAMES
 
-IGNORED_DIRS = {".pamet"} | MIGRATION_BACKUP_DIR_NAMES
+PROJECT_MARKER_DIR = ".pamet"
+IGNORED_DIRS = {PROJECT_MARKER_DIR} | MIGRATION_BACKUP_DIR_NAMES
+
+
+def is_nested_project_dir(path: Path) -> bool:
+    """Return True if *path* is the root of a nested Pamet project.
+
+    Any subdirectory containing a ``.pamet`` folder is an independent Pamet
+    project; outer walks, watchers, and page writes must stop at its boundary.
+    """
+    try:
+        return (path / PROJECT_MARKER_DIR).is_dir()
+    except OSError:
+        return False
+
+
+def has_nested_project_ancestor(repo_root: Path, rel_path: str) -> bool:
+    """Return True if any parent folder of *rel_path* inside *repo_root* is a nested project."""
+    parts = rel_path.split("/")[:-1]
+    cur = repo_root
+    for part in parts:
+        if not part or part in (".", ".."):
+            continue
+        cur = cur / part
+        if is_nested_project_dir(cur):
+            return True
+    return False
 
 
 def matches_exclude(name: str, rel_path: str, patterns: list[str]) -> bool:
@@ -90,6 +116,8 @@ def walk_project(
             if entry.name in IGNORED_DIRS:
                 continue
             if matches_exclude(entry.name, rel, exclude_patterns):
+                continue
+            if is_nested_project_dir(entry):
                 continue
             yield entry
             yield from walk_project(
