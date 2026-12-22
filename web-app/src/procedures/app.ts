@@ -74,17 +74,76 @@ export function switchProject(projectId: string | null): Promise<void> {
 
 // --- Navigation procedures ---
 
+function hasMissingReadProblems(appViewState: AppViewState): boolean {
+    const problems = appViewState.currentStorageProject?.filesystem?.problems;
+    if (!problems) return false;
+    return Object.values(problems).some(
+        p => p.kind === 'unreadable_file' || p.kind === 'unlisted_folder',
+    );
+}
+
+/**
+ * Resolve the landing page for the currently attached project when no explicit
+ * page ID was requested:
+ *   1. `home_page_id`, if it exists in the domain store.
+ *   2. An existing page in the project (deterministic path order).
+ *   3. If empty and `createIfEmpty` is true, create a new home page.
+ *
+ * Self-heals `home_page_id` when falling back or creating a page, unless the
+ * filesystem reports unreadable files or unlisted folders (so a temporarily
+ * unreadable home page isn't un-homed or duplicated).
+ */
+export function resolveDefaultPageId(
+    appViewState: AppViewState,
+    { createIfEmpty = false }: { createIfEmpty?: boolean } = {},
+): string | null {
+    const projectState = appViewState.currentProjectState;
+    if (!projectState) return null;
+
+    const homePageId = projectState.home_page_id ?? null;
+    if (homePageId && pamet.page(homePageId)) {
+        return homePageId;
+    }
+
+    const canHealHome = !homePageId || !hasMissingReadProblems(appViewState);
+
+    const existingPages = Array.from(pamet.pages());
+    if (existingPages.length > 0) {
+        existingPages.sort((a, b) =>
+            (a.path || a.id).localeCompare(b.path || b.id),
+        );
+        const fallback = existingPages[0];
+        if (canHealHome) {
+            log.info(
+                homePageId
+                    ? `Home page ${homePageId} is missing; falling back to ${fallback.id}`
+                    : `No home page set; using existing page ${fallback.id}`,
+            );
+            projectActions.setHomePage(appViewState, fallback.id);
+        }
+        return fallback.id;
+    }
+
+    if (createIfEmpty && canHealHome) {
+        log.info(
+            homePageId
+                ? `Home page ${homePageId} is missing and project is empty; creating a home page`
+                : 'No home page set. Creating a home page',
+        );
+        const page = projectActions.createNewPageWithHelpNote();
+        projectActions.setHomePage(appViewState, page.id);
+        return page.id;
+    }
+
+    return homePageId;
+}
+
 /** Delete a page, create home if last, then navigate. */
 export async function deletePageAndNavigate(appViewState: AppViewState, page: Page): Promise<void> {
     projectActions.deletePageAndUpdateReferences(page);
     appActions.closeAppDialog(appViewState);
 
-    let pageId = appViewState.currentProjectState?.home_page_id ?? null;
-    if (!pageId && appViewState.currentProjectState) {
-        let newPage = projectActions.createNewPageWithHelpNote();
-        projectActions.setHomePage(appViewState, newPage.id);
-        pageId = newPage.id;
-    }
+    const pageId = resolveDefaultPageId(appViewState, { createIfEmpty: true });
     await pamet.navigateTo(new PametRoute({
         userId: appViewState.userId,
         projectId: appViewState.currentProjectId ?? undefined,
@@ -143,14 +202,8 @@ export async function ensureProjectAndNavigate(): Promise<void> {
     await switchProject(projectId);
     if (!appViewState.currentProjectState) return;
 
-    // 3. Resolve page (from route or home page), create if needed
-    let pageId = route.pageId ?? appViewState.currentProjectState.home_page_id;
-    if (!pageId) {
-        log.info('No home page set. Creating a home page');
-        let page = projectActions.createNewPageWithHelpNote();
-        projectActions.setHomePage(appViewState, page.id);
-        pageId = page.id;
-    }
+    // 3. Resolve page (explicit route page, or default landing page)
+    const pageId = route.pageId ?? resolveDefaultPageId(appViewState, { createIfEmpty: true });
 
     // 4. Build route and navigate
     const finalRoute = new PametRoute({

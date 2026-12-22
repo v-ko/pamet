@@ -23,7 +23,7 @@ import { FocusManager } from "@/services/FocusManager";
 import { Delta } from "sivkit/model/Delta";
 import { SyncedStore } from "sivkit/storage/sync/SyncedStore";
 import { WebSocketSyncedStore } from "sivkit/storage/sync/WebSocketSyncedStore";
-import { switchProject } from "@/procedures/app";
+import { resolveDefaultPageId, switchProject } from "@/procedures/app";
 import { appActions } from "@/actions/app";
 import { replayActions } from "@/actions/replay";
 import { PametRoute } from "@/services/routing/PametRoute";
@@ -422,7 +422,7 @@ export class PametFacade extends PametStore {
 
         // Resolve default page if not specified
         const pageId = route.pageId
-            ?? (appViewState.currentProjectState?.home_page_id ?? null);
+            ?? resolveDefaultPageId(appViewState, { createIfEmpty: false });
         if (!route.pageId && pageId) {
             route = new PametRoute({
                 userId: route.userId,
