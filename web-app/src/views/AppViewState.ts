@@ -42,7 +42,8 @@ export enum PageError {
 
 export enum ProjectError {
   NoError,
-  NotFound
+  NotFound,
+  LoadFailed
 }
 
 export type SaveStatus = 'saved' | 'unsaved' | 'saving' | 'error';
@@ -67,6 +68,7 @@ export class AppViewState {
   trackedProjects: ProjectReference[] = [];
   recentProjects: ProjectReference[] = [];
   projectError: ProjectError = ProjectError.NoError;
+  projectErrorMessage: string | null = null;
 
   currentPageId: string | null = null;
   currentPageViewState: PageViewState | null = null;
@@ -202,6 +204,7 @@ export class AppViewState {
       storageErrors: computed,
       pageError: observable,
       projectError: observable,
+      projectErrorMessage: observable,
       startupErrors: observable,
       dialogMode: observable,
       loadingDialogState: observable,

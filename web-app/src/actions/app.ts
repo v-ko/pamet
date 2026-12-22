@@ -102,14 +102,24 @@ class AppActions {
     }
 
     @action({ issuer: 'service' })
-    reflectCurrentProjectState(state: AppViewState, projectData: PametProjectData | null, projectError: ProjectError = ProjectError.NoError) {
+    reflectCurrentProjectState(
+        state: AppViewState,
+        projectData: PametProjectData | null,
+        projectError: ProjectError = ProjectError.NoError,
+        projectErrorMessage: string | null = null,
+    ) {
         // This is used only for setting the state. The actual project
         // switching is done in the switchToProject procedure
         log.info('Setting projectId in view state', projectData ? projectData.id : null);
         state.currentProjectId = projectData ? projectData.id : null;
         state.currentProjectState = projectData;
         state.projectError = projectError;
+        state.projectErrorMessage = projectErrorMessage;
         state.currentPageId = null;
+        if (!projectData) {
+            state.currentPageViewState = null;
+            state.pageError = PageError.NoError;
+        }
     }
 
     @action({ issuer: 'service' })

@@ -9,6 +9,7 @@ import { Arrow } from "@/model/Arrow";
 import { InMemoryStore } from "sivkit/storage/domain-store/InMemoryStore";
 import { PAMET_INMEMORY_STORE_CONFIG } from "@/storage/PametStore";
 import { OptimisticProjectSyncService } from "@/storage/OptimisticProjectSyncService";
+import { readHttpErrorDetail } from "@/storage/DesktopStorageAddon";
 import { UserSettings } from "@/model/config/UserSettings";
 import { DeviceState } from "@/model/config/DeviceState";
 import { ProjectProperties } from "@/model/config/ProjectProperties";
@@ -685,9 +686,9 @@ export class PametFacade extends PametStore {
             cache: 'no-store',
         });
         if (!response.ok) {
-            throw new Error(
-                `Failed to load project properties (${response.status} ${response.statusText})`,
-            );
+            const detail = await readHttpErrorDetail(response);
+            const fallback = `Failed to load project properties (${response.status} ${response.statusText})`;
+            throw new Error(detail ?? fallback);
         }
         const payload = await response.json() as { properties?: Record<string, any> };
         if (!payload?.properties) {

@@ -18,6 +18,43 @@ import { buildRestApiAuthHeaders } from 'sivkit/storage/rest-api/Auth';
 const log = getLogger('DesktopStorageAddon');
 
 /**
+ * Extract a human-readable error message from a non-OK desktop API response.
+ * Supports FastAPI `{"detail": "..."}` / `{"detail": {"message": "..."}}` /
+ * validation error lists, as well as plain-text bodies.
+ */
+export async function readHttpErrorDetail(response: Response): Promise<string | null> {
+    const text = await response.text().catch(() => '');
+    const trimmed = text.trim();
+    if (!trimmed) return null;
+    try {
+        const parsed = JSON.parse(trimmed) as { detail?: unknown; message?: unknown };
+        const detail = parsed?.detail ?? parsed;
+        if (typeof detail === 'string' && detail.trim()) {
+            return detail.trim();
+        }
+        if (detail && typeof detail === 'object') {
+            if (Array.isArray(detail)) {
+                const msgs = detail
+                    .map(item => (item && typeof item === 'object' && typeof (item as { msg?: unknown }).msg === 'string'
+                        ? (item as { msg: string }).msg.trim()
+                        : null))
+                    .filter((msg): msg is string => !!msg);
+                if (msgs.length > 0) return msgs.join('; ');
+            } else if ('message' in detail) {
+                const msg = (detail as { message?: unknown }).message;
+                if (typeof msg === 'string' && msg.trim()) {
+                    return msg.trim();
+                }
+            }
+        }
+        return null;
+    } catch {
+        // Non-JSON response body (skip raw HTML error pages)
+        return trimmed.startsWith('<') ? null : trimmed;
+    }
+}
+
+/**
  * Desktop-specific addon for ProjectStorageManager.
  *
  * Handles:
@@ -61,7 +98,10 @@ export class DesktopStorageAddon implements StorageAddon {
             body: JSON.stringify({ uri: projectUri }),
         });
         if (!response.ok) {
-            throw new Error(`Failed to setup bridge (${response.status} ${response.statusText})`);
+            const detail = await readHttpErrorDetail(response);
+            const fallback = `Failed to setup bridge (${response.status} ${response.statusText})`;
+            log.error(detail ? `${fallback}: ${detail}` : fallback);
+            throw new Error(detail ?? fallback);
         }
         log.info('Bridge established for project', this._projectId);
     }
@@ -76,7 +116,9 @@ export class DesktopStorageAddon implements StorageAddon {
             headers: this._headers,
         });
         if (!response.ok) {
-            log.error(`Failed to discard bridge (${response.status} ${response.statusText})`);
+            const detail = await readHttpErrorDetail(response);
+            const fallback = `Failed to discard bridge (${response.status} ${response.statusText})`;
+            log.error(detail ? `${fallback}: ${detail}` : fallback);
         } else {
             log.info('Bridge discarded for project', this._projectId);
         }

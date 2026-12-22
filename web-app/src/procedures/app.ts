@@ -58,7 +58,18 @@ export function switchProject(projectId: string | null): Promise<void> {
                 return;
             }
 
-            await pamet.attachProjectAsCurrent(projectId);
+            try {
+                await pamet.attachProjectAsCurrent(projectId);
+            } catch (e) {
+                const message = e instanceof Error ? e.message : String(e);
+                appActions.reflectCurrentProjectState(
+                    appViewState,
+                    null,
+                    ProjectError.LoadFailed,
+                    message,
+                );
+                throw e;
+            }
             const projectData = pamet.loadProjectProperties(projectId);
             appActions.reflectCurrentProjectState(appViewState, projectData ?? null);
         } finally {

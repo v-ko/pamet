@@ -123,6 +123,13 @@ const WebApp = observer(({ state }: { state: AppViewState }) => {
   if (state.projectError === ProjectError.NotFound) {
     errorMessages.push("Project not found")
     shouldDisplayPage = false
+  } else if (state.projectError === ProjectError.LoadFailed) {
+    errorMessages.push(
+      state.projectErrorMessage
+        ? `Failed to open project: ${state.projectErrorMessage}`
+        : "Failed to open project"
+    )
+    shouldDisplayPage = false
   } else {
     if (state.pageError === PageError.NotFound) {
       errorMessages.push("Page not found")

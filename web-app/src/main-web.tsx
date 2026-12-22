@@ -4,7 +4,7 @@ import "@/index.css";
 
 import { getLogger, setupWebWorkerLoggingChannel } from 'sivkit/logging';
 import { pamet, type ProjectStorageConfigFactory } from "@/app/facade";
-import { AppViewState } from "@/views/AppViewState";
+import { AppViewState, ProjectError } from "@/views/AppViewState";
 import { DEFAULT_KEYBINDINGS } from "@/app/default-keybindings";
 import { ensureProjectAndNavigate } from "@/procedures/app";
 import { appActions } from "@/actions/app";
@@ -164,7 +164,9 @@ async function initializeWebApp() {
         await ensureProjectAndNavigate()
     } catch (e) {
         log.error("Error in updateAppFromRouteOrAutoassist", e);
-        appActions.reportStartupError(appViewState, "Failed to open project", e);
+        if (appViewState.projectError === ProjectError.NoError) {
+            appActions.reportStartupError(appViewState, "Failed to open project", e);
+        }
     }
   } finally {
     pamet.hideSplash();
