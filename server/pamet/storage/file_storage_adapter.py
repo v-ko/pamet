@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Iterable
 
 from sivkit.libs.model import Entity
+from sivkit.storage.fs.names import canonical_key
 from sivkit.storage.fs.ops import (
+    Fingerprint,
     UnsafePath,
     check_new_path,
     create_new,
@@ -21,11 +23,37 @@ from sivkit.storage.fs.ops import (
     resolve_in_root,
 )
 
+from pamet.model.drawio_note import DrawioNote
 from pamet.model.note import Note
+from pamet.services.constants import MAX_CANVAS_FILE_BYTES
 from pamet.storage.content_paths import check_media_path
+from pamet.storage.disk_index import file_fingerprint
 from pamet.storage.file_index import FileIndex, content_hash
 
 log = logging.getLogger(__name__)
+
+# Maximum blob size we will read during background watcher hashing.
+MAX_BLOB_HASH_BYTES = MAX_CANVAS_FILE_BYTES
+
+
+class ConcurrentFileWrite(Exception):
+    """Raised when a file changed or appeared truncated while being read and hashed."""
+
+
+def entity_file_refs(entity: Entity) -> list[str]:
+    """Return project-relative blob paths referenced by *entity*."""
+    if isinstance(entity, DrawioNote):
+        path = entity.diagram_path
+        return [path] if isinstance(path, str) and path else []
+    if isinstance(entity, Note):
+        content = getattr(entity, "content", None)
+        if isinstance(content, Mapping):
+            image_ref = content.get("image")
+            if isinstance(image_ref, Mapping):
+                path = image_ref.get("path")
+                if isinstance(path, str) and path:
+                    return [path]
+    return []
 
 
 def _index_path(repo_root: Path) -> Path:
@@ -33,22 +61,17 @@ def _index_path(repo_root: Path) -> Path:
 
 
 def rebuild_file_index(repo_root: Path, entities: Iterable[Entity]) -> None:
-    """Rebuild the content-hash index from image paths referenced in notes."""
+    """Rebuild the content-hash index from file paths referenced in notes."""
     referenced: dict[str, Path] = {}
     for entity in entities:
-        if not isinstance(entity, Note):
-            continue
-        image_ref = getattr(entity, "content", {}).get("image")
-        if not image_ref or not image_ref.get("path"):
-            continue
-        rel = image_ref["path"]
-        try:
-            check_media_path(rel)
-            abs_path = resolve_in_root(repo_root, rel)
-        except (UnsafePath, OSError):
-            continue
-        if abs_path.exists():
-            referenced[rel] = abs_path
+        for rel in entity_file_refs(entity):
+            try:
+                check_media_path(rel)
+                abs_path = resolve_in_root(repo_root, rel)
+            except (UnsafePath, OSError):
+                continue
+            if abs_path.is_file():
+                referenced[rel] = abs_path
 
     index = FileIndex(_index_path(repo_root))
     try:
@@ -114,6 +137,56 @@ class FileStorageAdapter:
             if deleted:
                 self._index.remove(rel)
             return deleted
+
+    async def refresh_file(self, rel: str) -> tuple[str, Fingerprint] | None:
+        """Read *rel* from disk, compute its hash from actual bytes, and update FileIndex.
+
+        Returns ``(content_hash, fingerprint)`` or ``None`` if the file does not
+        exist on disk. Raises ``ConcurrentFileWrite`` if the file's fingerprint
+        changed while reading or appears mid-write/truncated, or ``UnsafePath`` /
+        ``OSError`` on failure. FileIndex SQLite updates are best-effort.
+        """
+        check_media_path(rel)
+        result = await asyncio.to_thread(_read_and_hash, self._repo_root, rel)
+        async with self._lock:
+            try:
+                if result is None:
+                    self._index.remove(rel)
+                else:
+                    digest, fp = result
+                    self._index.put(rel, digest, fp.mtime_ns)
+            except Exception as exc:
+                log.warning("Best-effort FileIndex update failed for %r: %s", rel, exc)
+        return result
+
+
+def _read_and_hash(root: Path, rel: str) -> tuple[str, Fingerprint] | None:
+    """Blocking: read and hash *rel* while checking for concurrent external writes."""
+    path = resolve_in_root(root, rel)
+    if not path.is_file():
+        return None
+    fp_before = file_fingerprint(path)
+    if fp_before is None:
+        return None
+    if fp_before.size > MAX_BLOB_HASH_BYTES:
+        raise OSError(f"Blob exceeds maximum hash size ({MAX_BLOB_HASH_BYTES} bytes)")
+    data = path.read_bytes()
+    fp_after = file_fingerprint(path)
+    if fp_after is None:
+        return None
+    if fp_before != fp_after:
+        raise ConcurrentFileWrite(rel)
+    if not data:
+        raise ConcurrentFileWrite(rel)
+    if canonical_key(rel).endswith(".drawio"):
+        stripped = data.rstrip()
+        if not (
+            stripped.endswith(b"</mxfile>")
+            or stripped.endswith(b"</mxGraphModel>")
+            or stripped.endswith(b"/>")
+        ):
+            raise ConcurrentFileWrite(rel)
+    return content_hash(data), fp_after
 
 
 def _write_new(root: Path, rel: str, data: bytes) -> tuple[str, int]:

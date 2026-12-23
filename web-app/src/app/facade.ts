@@ -128,7 +128,13 @@ export class PametFacade extends PametStore {
         return this._replayService;
     }
 
-    themeManager: ThemeManager = new ThemeManager();
+    private _themeManager: ThemeManager | null = null;
+    get themeManager(): ThemeManager {
+        if (!this._themeManager) {
+            this._themeManager = new ThemeManager();
+        }
+        return this._themeManager;
+    }
     context: any = {};
     _projectStorageConfigFactory: ProjectStorageConfigFactory | null = null
     _entityProblemCounts: Map<string, { count: number, firstError?: unknown }> = new Map();
@@ -1056,6 +1062,46 @@ export class PametFacade extends PametStore {
         }
 
         await this.storageService.removeFile(currentProjectId, path);
+    }
+
+    async openProjectFile(path: string, projectId?: string): Promise<void> {
+        const targetProjectId = projectId ?? this.appViewState.currentProjectId;
+        if (!targetProjectId) {
+            throw new Error('No current project set');
+        }
+        const baseUrl = window.PAMET_DESKTOP_API_BASE_URL;
+        if (!baseUrl) {
+            throw new Error('Desktop API is not available');
+        }
+        const token = window.PAMET_DESKTOP_ACCESS_TOKEN;
+        if (!token) {
+            throw new Error('Desktop access token is not available');
+        }
+        const resp = await fetch(
+            `${baseUrl}/desktop/projects/${encodeURIComponent(targetProjectId)}/files/open`,
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${token}`,
+                },
+                // Explicit Bearer auth only (no cookie credentials) to prevent same-site CSRF.
+                credentials: 'omit',
+                body: JSON.stringify({ path }),
+            }
+        );
+        if (!resp.ok) {
+            let detail = `HTTP ${resp.status}`;
+            try {
+                const body = await resp.json();
+                if (body?.detail) {
+                    detail = String(body.detail);
+                }
+            } catch {
+                // ignore non-JSON error body
+            }
+            throw new Error(detail);
+        }
     }
 
     applyDelta(delta: Delta, origin?: Origin, skipIrrationalOperations: boolean = false): Delta {

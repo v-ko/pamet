@@ -9,6 +9,10 @@ import React from 'react';
 import "@/views/page/PageView.css";
 
 import { createNoteWithImageFromBlob } from '@/procedures/page';
+import {
+  canAnyExtensionAcceptFile,
+  dispatchExtensionFileDrop,
+} from '@/extensions/registry';
 import { MouseState } from '@/views/AppViewState';
 import { NoteVirtualComponent } from '../note/NoteVirtualComponent';
 import { PageController } from '@/views/page/PageController';
@@ -65,13 +69,28 @@ export const PageView = observer(({ state, mouseState }: { state: PageViewState,
   const handleDragEnter = (event: React.DragEvent) => {
     event.preventDefault();
     event.stopPropagation();
+    if (state.isReplay) {
+      setIsDraggingOver(false);
+      setIsDropAllowed(false);
+      return;
+    }
     setIsDraggingOver(true);
 
-    // Check if the dragged items are files and if they are of a supported type
+    // Check if the dragged items are files and if they are of a supported type.
+    // Browsers often report empty or generic MIME types for `.drawio` at dragenter,
+    // so accept those tentatively and validate filenames at drop time.
     const items = event.dataTransfer.items;
     if (items && items.length > 0) {
       for (let i = 0; i < items.length; i++) {
-        if (items[i].kind === 'file' && items[i].type.startsWith('image/')) {
+        const item = items[i];
+        if (
+          item.kind === 'file' &&
+          (item.type.startsWith('image/') ||
+            item.type === '' ||
+            item.type === 'application/octet-stream' ||
+            item.type === 'application/xml' ||
+            item.type === 'text/xml')
+        ) {
           setIsDropAllowed(true);
           return;
         }
@@ -96,16 +115,28 @@ export const PageView = observer(({ state, mouseState }: { state: PageViewState,
     event.stopPropagation();
     setIsDraggingOver(false);
 
+    if (state.isReplay) {
+      setIsDropAllowed(false);
+      return;
+    }
+
     const files = event.dataTransfer.files;
     if (files && files.length > 0) {
       let position = state.viewport.unprojectPoint(new Point2D([event.clientX, event.clientY]));
-      const imageFiles = Array.from(files).filter(file => file.type.startsWith('image/'));
+      const droppedFiles = Array.from(files);
 
-      for (const imageFile of imageFiles) {
+      for (const file of droppedFiles) {
         try {
-          position = await createNoteWithImageFromBlob(state.page().id, position, imageFile);
+          if (canAnyExtensionAcceptFile(file)) {
+            const nextPos = await dispatchExtensionFileDrop(file, state.page().id, position);
+            if (nextPos !== null) {
+              position = nextPos;
+            }
+          } else if (file.type.startsWith('image/')) {
+            position = await createNoteWithImageFromBlob(state.page().id, position, file);
+          }
         } catch (error) {
-          log.error('Error creating image note from dropped file:', error);
+          log.error('Error creating note from dropped file:', error);
         }
       }
     }

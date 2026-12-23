@@ -22,12 +22,14 @@ import { VcsAdapterNames } from 'sivkit/storage/repository/Repository';
 import { StorageServiceProxy } from "sivkit/storage/management/StorageServiceProxy";
 import { LOCAL_USER_ID } from "@/app/constants";
 import { registerEntityClasses } from "@/app/entityRegistrationHack";
+import { registerCanvasViews } from "@/views/viewRegistration";
 import { buildDeviceBranchName } from "./app/util";
 import { ErrorBoundary } from "@/views/ErrorBoundary";
 
 const log = getLogger("main-web.tsx");
 setupWebWorkerLoggingChannel();
 registerEntityClasses();
+registerCanvasViews();
 
 // Pass the facade to all components
 (window as any).pamet = pamet; // For debugging convenience

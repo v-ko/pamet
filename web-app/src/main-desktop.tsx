@@ -21,6 +21,7 @@ import { FileStoreAdapterNames, RemoteStoreNames } from 'sivkit/storage/manageme
 import { VcsAdapterNames } from 'sivkit/storage/repository/Repository';
 import { StorageServiceProxy } from "sivkit/storage/management/StorageServiceProxy";
 import { registerEntityClasses } from "@/app/entityRegistrationHack";
+import { registerCanvasViews } from "@/views/viewRegistration";
 import { LOCAL_USER_ID } from "@/app/constants";
 import { buildDeviceBranchName } from "./app/util";
 import { ErrorBoundary } from "@/views/ErrorBoundary";
@@ -28,6 +29,7 @@ import { ErrorBoundary } from "@/views/ErrorBoundary";
 const log = getLogger("main-desktop.tsx");
 setupWebWorkerLoggingChannel();
 registerEntityClasses();
+registerCanvasViews();
 
 // Desktop mode access token (injected by desktop app)
 declare global {

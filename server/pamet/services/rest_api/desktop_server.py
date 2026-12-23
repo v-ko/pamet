@@ -98,10 +98,16 @@ class DesktopServer:
                 await dss.close()
 
         self.app = FastAPI(lifespan=_lifespan)
+        allowed_origins = {
+            f"http://127.0.0.1:{self._port}",
+            f"http://localhost:{self._port}",
+        }
         if frontend_dev_server_url:
+            dev_origin = frontend_dev_server_url.rstrip("/")
+            allowed_origins.add(dev_origin)
             self.app.add_middleware(
                 CORSMiddleware,
-                allow_origins=[frontend_dev_server_url.rstrip("/")],
+                allow_origins=[dev_origin],
                 allow_credentials=True,
                 allow_methods=["*"],
                 allow_headers=["*"],
@@ -109,6 +115,7 @@ class DesktopServer:
 
         self.app.state.web_app_static_build_path = self.web_app_static_build_path
         self.app.state.desktop_access_token = self.desktop_access_token
+        self.app.state.allowed_origins = frozenset(allowed_origins)
         self.phone_service = PhoneService(self.config_dir)
         self.app.state.phone_service = self.phone_service
 

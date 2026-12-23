@@ -1,27 +1,30 @@
 import { getLogger } from 'sivkit/logging';
 
-// Entity imports that are required to activate @entityType decorators
+// Pure model entity imports that activate @entityType decorators.
+// Kept strictly free of views/ and facade.ts so SharedWorkers can call this safely.
 import { CardNote } from "@/model/CardNote";
 import { OtherPageListNote } from "@/model/OtherPageListNote";
 import { ScriptNote } from "@/model/ScriptNote";
+import { DrawioNote } from "@/extensions/drawio/DrawioNote";
 import { Page } from "@/model/Page";
 import { Arrow } from "@/model/Arrow";
-import { ScriptNoteCanvasView } from '@/views/note/ScriptNoteCanvasView';
-import { CardNoteCanvasView } from '@/views/note/CardNoteCanvasView';
 
 const log = getLogger('entityRegistration');
 
 /**
- * Registers all entity classes by importing them, which triggers the @entityType decorators.
- * This function must be called in both the main thread and service worker contexts
- * to ensure entity deserialization works properly.
+ * Registers all pure model entity classes so entity deserialization works in
+ * both the main thread and SharedWorker contexts without bundling views/.
  */
-export function registerEntityClasses(): void {
-    // Ensure the imports are not tree-shaken by referencing them
+export function registerModelEntities(): void {
     const entityClasses = [
-        CardNote, OtherPageListNote, ScriptNote,
-        Page, Arrow, ScriptNoteCanvasView, CardNoteCanvasView
+        CardNote, OtherPageListNote, ScriptNote, DrawioNote,
+        Page, Arrow,
     ];
 
-    log.info('Registered entity classes:', entityClasses.map(cls => cls.name));
+    log.info('Registered model entity classes:', entityClasses.map(cls => cls.name));
+}
+
+/** Backwards-compatible alias used by workers and tests. */
+export function registerEntityClasses(): void {
+    registerModelEntities();
 }

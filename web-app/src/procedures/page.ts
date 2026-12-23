@@ -11,6 +11,11 @@ import { ImageVerdict, determineConversionPreset, shouldCompressImage } from "@/
 import { convertImage, extractImageDimensions } from "sivkit/util/media";
 import { mapMimeTypeToFileExtension } from "sivkit/util/base";
 import { CardNote } from "@/model/CardNote";
+import { DrawioNote } from "@/extensions/drawio/DrawioNote";
+import {
+    addDrawioFileUnique,
+    diagramCaptionFromPath,
+} from "@/extensions/drawio/drawioProcedures";
 import { Note } from "@/model/Note";
 import { Arrow } from "@/model/Arrow";
 import { NoteViewState } from "@/views/note/NoteViewState";
@@ -121,37 +126,58 @@ export async function pasteInternal(
     const { notesToInsert, arrowsToInsert } = preparePasteTransform(appViewState, state, relativeTo);
 
     // Cross-project paste: if clipboard came from a different project,
-    // copy blobs into the current project and remap image paths on pasted notes.
+    // copy blobs into the current project and remap image/diagram paths on pasted notes.
     const currentProjectId = appViewState.currentProjectId;
+    const targetPageId = state.page().id;
     const sourceProjectId = appViewState.clipboardProjectId;
     if (currentProjectId && sourceProjectId && sourceProjectId !== currentProjectId) {
-        // Collect notes with images
+        // Collect notes with external blobs (CardNote images + DrawioNote diagrams)
         const notesWithImages = notesToInsert.filter(n => n instanceof CardNote && n.content.image?.path);
+        const notesWithDiagrams = notesToInsert.filter(n => n instanceof DrawioNote && n.diagramPath);
 
-        if (notesWithImages.length > 0) {
+        if (notesWithImages.length > 0 || notesWithDiagrams.length > 0) {
             // Show loading dialog for cross-project file copy
             appActions.updateSystemDialogState(appViewState, {
                 title: 'Copying files from source project...',
             });
 
             const sourceConfig = pamet.projectStorageConfig(sourceProjectId);
-            try {
-                // Temporarily load the source project for file access
-                await pamet.storageService.loadProject(sourceProjectId, sourceConfig);
+            const sourceUri = appViewState.trackedProject(sourceProjectId)?.uri;
+            let sourceLoaded = false;
+            let diagramCopyError: string | null = null;
+            const createdDiagramPaths: string[] = [];
 
-                const pathRemap = new Map<string, { path: string, hash: string }>(); // old path -> new {path, hash}
+            const cleanupCreatedDiagrams = async () => {
+                for (const createdPath of createdDiagramPaths) {
+                    await pamet.storageService
+                        .removeFile(currentProjectId, createdPath)
+                        .catch((e) => log.error('Failed rolling back copied diagram', createdPath, e));
+                }
+            };
+
+            try {
+                // Temporarily load the source project (passing tracked URI for desktop bridge)
+                await pamet.storageService.loadProject(
+                    sourceProjectId,
+                    sourceConfig,
+                    undefined,
+                    sourceUri
+                );
+                sourceLoaded = true;
+
+                const imagePathRemap = new Map<string, { path: string, hash: string }>();
                 for (const note of notesWithImages) {
                     if (note instanceof CardNote && note.content.image?.path) {
                         const oldPath = note.content.image.path;
-                        if (pathRemap.has(oldPath)) {
-                            const remapped = pathRemap.get(oldPath)!;
+                        if (imagePathRemap.has(oldPath)) {
+                            const remapped = imagePathRemap.get(oldPath)!;
                             note.content.image = { ...note.content.image, path: remapped.path, hash: remapped.hash };
                             continue;
                         }
                         try {
                             const blob = await pamet.storageService.getFile(sourceProjectId, oldPath);
-                            const result = await pamet.addFile(blob, oldPath);
-                            pathRemap.set(oldPath, result);
+                            const result = await pamet.storageService.addFile(currentProjectId, blob, oldPath);
+                            imagePathRemap.set(oldPath, result);
                             note.content.image = {
                                 ...note.content.image,
                                 path: result.path,
@@ -163,12 +189,68 @@ export async function pasteInternal(
                         }
                     }
                 }
+
+                const diagramPathRemap = new Map<string, { path: string, hash: string }>();
+                for (const note of notesWithDiagrams) {
+                    if (note instanceof DrawioNote && note.diagramPath) {
+                        const oldPath = note.diagramPath;
+                        if (diagramPathRemap.has(oldPath)) {
+                            const remapped = diagramPathRemap.get(oldPath)!;
+                            note.diagramPath = remapped.path;
+                            note.diagramHash = remapped.hash;
+                            continue;
+                        }
+                        try {
+                            const blob = await pamet.storageService.getFile(sourceProjectId, oldPath);
+                            const result = await addDrawioFileUnique(
+                                blob,
+                                diagramCaptionFromPath(oldPath),
+                                currentProjectId
+                            );
+                            createdDiagramPaths.push(result.path);
+                            diagramPathRemap.set(oldPath, result);
+                            note.diagramPath = result.path;
+                            note.diagramHash = result.hash;
+                            log.info(`Cross-project paste: remapped diagram ${oldPath} -> ${result.path}`);
+                        } catch (err) {
+                            log.error(`Cross-project paste: failed to copy diagram ${oldPath}`, err);
+                            diagramCopyError = err instanceof Error ? err.message : String(err);
+                            break;
+                        }
+                    }
+                }
+            } catch (err) {
+                log.error(`Cross-project paste: failed loading source project ${sourceProjectId}`, err);
+                if (notesWithDiagrams.length > 0) {
+                    diagramCopyError = err instanceof Error ? err.message : String(err);
+                } else {
+                    window.alert(`Failed to load source project files: ${err instanceof Error ? err.message : String(err)}`);
+                }
             } finally {
-                // Unload only if it was successfully loaded (ref count > 0)
-                await pamet.storageService.unloadProject(sourceProjectId).catch(
-                    (e) => log.error('Error unloading source project after paste', e)
-                );
+                if (sourceLoaded) {
+                    await pamet.storageService.unloadProject(sourceProjectId).catch(
+                        (e) => log.error('Error unloading source project after paste', e)
+                    );
+                }
                 appActions.updateSystemDialogState(appViewState, null);
+            }
+
+            if (diagramCopyError !== null) {
+                await cleanupCreatedDiagrams();
+                window.alert(`Paste cancelled: failed to copy draw.io diagram from source project (${diagramCopyError}).`);
+                return;
+            }
+
+            // Revalidate active project/page in case the user navigated during async copy.
+            const activePageVS = appViewState.currentPageViewState;
+            if (
+                appViewState.currentProjectId !== currentProjectId ||
+                !activePageVS ||
+                activePageVS.isReplay ||
+                activePageVS.page().id !== targetPageId
+            ) {
+                await cleanupCreatedDiagrams();
+                return;
             }
         }
     }

@@ -5,6 +5,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { registerEntityClasses } from "@/app/entityRegistrationHack";
+import { registerCanvasViews } from "@/views/viewRegistration";
 import { pamet } from "@/app/facade";
 import { AppViewState } from "@/views/AppViewState";
 import { LOCAL_USER_ID } from "@/app/constants";
@@ -14,6 +15,7 @@ import "./mobile.css";
 
 // Register all Pamet entity & canvas view classes before any store hydration or rendering.
 registerEntityClasses();
+registerCanvasViews();
 
 // Initialize AppViewState + ThemeManager so DirectRenderer & chrome CSS tokens work seamlessly.
 pamet.setAppViewState(new AppViewState({ userId: LOCAL_USER_ID }));

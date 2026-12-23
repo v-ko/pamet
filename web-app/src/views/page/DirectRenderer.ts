@@ -15,6 +15,7 @@ import { Note } from "@/model/Note";
 import { pamet } from "@/app/facade";
 import { getPageNavigationState, PageAnimation } from "@/views/page/render-utils";
 import { Point2D } from "sivkit/primitives/Point2D";
+import { drawioRenderService } from "@/extensions/drawio/DrawioRenderService";
 
 let log = getLogger('DirectRenderer');
 
@@ -73,6 +74,7 @@ export class DirectRenderer {
 
     // Release resources and cancel any pending renders
     dispose() {
+        drawioRenderService.unsubscribeRenderer(this);
         if (this.reqeustAnimationFrameRet !== null) {
             cancelAnimationFrame(this.reqeustAnimationFrameRet);
             this.reqeustAnimationFrameRet = null;

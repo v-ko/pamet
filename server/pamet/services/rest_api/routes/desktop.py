@@ -4,7 +4,11 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import re
+import shutil
+import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,12 +26,13 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
 from sivkit.libs.command import get_command
 from sivkit.libs.model import dump_to_dict, get_schema_version
 from sivkit.storage.commit import Commit, CommitMetadata
 from sivkit.storage.commit_graph import BranchMetadata
-from sivkit.storage.fs.names import UnsafeName
-from sivkit.storage.fs.ops import Conflict, UnsafePath
+from sivkit.storage.fs.names import UnsafeName, canonical_key
+from sivkit.storage.fs.ops import Conflict, UnsafePath, resolve_in_root
 from sivkit.storage.store_sync_service import SCHEMA_VERSION_HEADER
 from sivkit.storage.vcs_adapter import InternalRepoUpdate, SchemaVersionMismatchError
 from starlette.websockets import WebSocket, WebSocketState
@@ -48,6 +53,7 @@ from pamet.services.full_change_history_service import (
 )
 from pamet.services.project_sync.project_folder_manager import FileSaveError
 from pamet.storage.canvas_writes import SaveRejected
+from pamet.storage.content_paths import check_media_path
 from pamet.storage.project_walk import ProjectTooLargeError
 
 log = logging.getLogger(__name__)
@@ -608,6 +614,109 @@ async def delete_file(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail="File not found")
+    return {"ok": True}
+
+
+OPENABLE_FILE_EXTENSIONS = frozenset({".drawio"})
+_DRAWIO_MAGIC_PREFIXES = (b"<mxfile", b"<?xml", b"<mxgraphmodel")
+
+
+class OpenFileRequest(BaseModel):
+    path: str
+
+
+async def require_desktop_bearer_and_origin(request: Request) -> None:
+    """Require explicit Bearer token (no cookie fallback) + allowed Origin if sent."""
+    expected_token = getattr(request.app.state, "desktop_access_token", None)
+    if expected_token:
+        provided = _extract_bearer_token(request.headers.get("Authorization"))
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            raise HTTPException(
+                status_code=401,
+                detail="Unauthorized (Bearer token required)",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    origin = request.headers.get("Origin")
+    allowed_origins = getattr(request.app.state, "allowed_origins", None)
+    if origin and allowed_origins and origin.rstrip("/") not in allowed_origins:
+        raise HTTPException(status_code=403, detail="Origin not allowed")
+
+
+def _looks_like_drawio_file(abs_path: Path) -> bool:
+    """Verify the file begins with draw.io XML so content-sniffing launchers cannot
+    be tricked into executing a renamed binary or script."""
+    with abs_path.open("rb") as fh:
+        head = fh.read(512)
+    trimmed = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return any(trimmed.startswith(prefix) for prefix in _DRAWIO_MAGIC_PREFIXES)
+
+
+def _open_local_file(abs_path: Path) -> None:
+    """Open *abs_path* with the OS default application without a shell."""
+    if sys.platform == "win32":
+        os.startfile(str(abs_path))  # type: ignore[attr-defined]
+        return
+    launcher_name = "open" if sys.platform == "darwin" else "xdg-open"
+    launcher = shutil.which(launcher_name)
+    if not launcher:
+        raise FileNotFoundError(f"{launcher_name} is not installed")
+    subprocess.Popen(
+        [launcher, str(abs_path)],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+@desktop_router.post(
+    "/desktop/projects/{project_id}/files/open",
+    dependencies=[Depends(require_desktop_bearer_and_origin)],
+)
+async def open_project_file(
+    project_id: str,
+    body: OpenFileRequest,
+):
+    pfm = _project_runtime(project_id)
+    rel = body.path
+    try:
+        check_media_path(rel)
+        abs_path = resolve_in_root(pfm.repo_root, rel)
+    except (UnsafePath, UnsafeName) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=403, detail=f"Cannot access path: {exc}"
+        ) from exc
+
+    norm_key = canonical_key(rel)
+    if not any(norm_key.endswith(ext) for ext in OPENABLE_FILE_EXTENSIONS):
+        raise HTTPException(
+            status_code=400,
+            detail="Only allowlisted diagram files (.drawio) can be opened",
+        )
+    if not abs_path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    try:
+        valid_content = await asyncio.to_thread(_looks_like_drawio_file, abs_path)
+    except OSError as exc:
+        raise HTTPException(status_code=403, detail=f"Cannot read file: {exc}") from exc
+    if not valid_content:
+        raise HTTPException(
+            status_code=400,
+            detail="File content is not a valid draw.io XML diagram",
+        )
+
+    try:
+        await asyncio.to_thread(_open_local_file, abs_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except OSError as exc:
+        log.error("Failed to open %r: %s", rel, exc)
+        raise HTTPException(
+            status_code=500, detail="Failed to launch file handler"
+        ) from exc
     return {"ok": True}
 
 

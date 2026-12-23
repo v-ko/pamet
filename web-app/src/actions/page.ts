@@ -6,6 +6,8 @@ import { pamet } from "@/app/facade";
 import { action } from "sivkit/registries/Action";
 
 import { getLogger } from "sivkit/logging";
+import { dispatchNoteEdit } from "@/extensions/registry";
+import { DrawioNote } from "@/extensions/drawio/DrawioNote";
 import { Rectangle } from "sivkit/primitives/Rectangle";
 import { Size } from "sivkit/primitives/Size";
 import { AGU, MAX_HEIGHT_SCALE, MIN_HEIGHT_SCALE, MIN_NOTE_HEIGHT } from "@/app/constants";
@@ -317,9 +319,19 @@ class PageActions {
 
   @action
   startEditingNote(state: PageViewState, note: Note) {
+    if (state.isReplay) {
+      return;
+    }
     // Block editing for project index header notes and explain behavior
     if (note.metadata?.is_project_index_header) {
       window.alert('Project Links Index is not editable. Double-click it to generate or update links under it.');
+      return;
+    }
+    if (dispatchNoteEdit(note, state)) {
+      return;
+    }
+    // Defense-in-depth: never open generic CardNote editor on DrawioNote (would strip DrawioContent).
+    if (note instanceof DrawioNote) {
       return;
     }
     let spawnPos = state.viewport.projectPoint(note.rect().topLeft());

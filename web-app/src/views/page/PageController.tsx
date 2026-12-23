@@ -20,6 +20,11 @@ import { reaction } from 'mobx';
 import { getLogger } from 'sivkit/logging';
 import React from 'react';
 import type { MenuItem } from '@/views/menu/Menu';
+import {
+  collectExtensionContextMenuItems,
+  dispatchNoteDoubleClick,
+} from '@/extensions/registry';
+import { DrawioNote } from '@/extensions/drawio/DrawioNote';
 
 const log = getLogger('PageController');
 
@@ -306,14 +311,24 @@ export class PageController {
       return items;
     }
 
-    // If right-clicked over a note, prefer Edit Note as the first item
+    // If right-clicked over a note, prefer Edit Note (or extension action) as the first item
     try {
       const realPos = this.pageVS.viewport.unprojectPoint(new Point2D([clientX, clientY]));
       const noteVS_underMouse = this.pageVS.noteViewStateAt(realPos);
-      if (noteVS_underMouse) {
-        items.push({ label: 'Edit Note', onClick: () => pageActions.startEditingNote(this.pageVS, noteVS_underMouse.note()), shortcut: getShortcut(commands.editSelectedNote.name) });
+      const noteUnderMouse = noteVS_underMouse ? noteVS_underMouse.note() : null;
+      const extItems = collectExtensionContextMenuItems({
+        pageVS: this.pageVS,
+        realPos,
+        noteUnderMouse,
+      });
+      if (noteUnderMouse) {
+        if (!(noteUnderMouse instanceof DrawioNote)) {
+          items.push({ label: 'Edit Note', onClick: () => pageActions.startEditingNote(this.pageVS, noteUnderMouse), shortcut: getShortcut(commands.editSelectedNote.name) });
+        }
+        items.push(...extItems);
       } else {
         items.push({ label: 'New Note', onClick: () => commands.createNewNote(), shortcut: getShortcut(commands.createNewNote.name) });
+        items.push(...extItems);
       }
     } catch { }
 
@@ -491,6 +506,10 @@ export class PageController {
     if (noteVS_underMouse !== null) {
       // If it's a link note - open the link
       let note = noteVS_underMouse.note();
+      // Let registered extensions handle subtype double-click first
+      if (dispatchNoteDoubleClick(note, this.pageVS)) {
+        return;
+      }
       // If it's a project index header - generate missing links
       if (note.metadata?.is_project_index_header === true) {
         try {

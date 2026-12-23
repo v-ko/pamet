@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from collections import Counter
 from collections.abc import AsyncGenerator
@@ -13,6 +14,7 @@ from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
 from sivkit.storage.fs.changes import ApplyResult, Create, Delete, Rename, Replace
 from sivkit.storage.fs.names import canonical_key
+from sivkit.storage.fs.ops import Conflict, UnsafePath, atomic_replace, resolve_in_root
 
 from pamet.desktop_app.config import (
     create_repo_settings,
@@ -20,6 +22,7 @@ from pamet.desktop_app.config import (
     repo_settings_path,
 )
 from pamet.model.arrow import Arrow
+from pamet.model.drawio_note import DrawioNote
 from pamet.model.page import Page
 from pamet.model.service_state import FileSystemState, ProjectProblem
 from pamet.services.backup import BackupService
@@ -38,9 +41,13 @@ from pamet.storage.canvas_writes import (
     target,
     write_changes,
 )
-from pamet.storage.content_paths import is_metadata_path
+from pamet.storage.content_paths import check_media_path, is_metadata_path
 from pamet.storage.disk_index import DiskEntry, Fingerprint, file_fingerprint
-from pamet.storage.file_storage_adapter import FileStorageAdapter, rebuild_file_index
+from pamet.storage.file_storage_adapter import (
+    ConcurrentFileWrite,
+    FileStorageAdapter,
+    rebuild_file_index,
+)
 from pamet.storage.folder_watcher import FolderDiff, FolderWatcher
 from pamet.storage.migrations.manager import MigrationManager
 from pamet.storage.pamet_in_memory_store import PametInMemoryStore
@@ -62,6 +69,9 @@ log = logging.getLogger(__name__)
 
 # Problem key in PFM.state["problems"] for watcher startup/runtime failures.
 WATCHER_PROBLEM_KEY = "__watcher__"
+
+# Bounded backoff schedule for transient blob read/concurrent-write retries.
+_BLOB_RETRY_DELAYS_S = (0.15, 0.4, 1.0)
 
 
 class FileSaveError(Exception):
@@ -197,6 +207,18 @@ class ProjectFolderManager:
         self._delta_queue: asyncio.Queue | None = None
         self._stream_closed = False
 
+        # Lazy-tracked diagram blob paths (immutable snapshots for watcher thread)
+        self._tracked_blob_paths: frozenset[str] = self._compute_tracked_blob_paths()
+        self._tracked_blob_keys: frozenset[str] = frozenset(
+            canonical_key(p) for p in self._tracked_blob_paths
+        )
+        self._blob_updates_enabled: bool = False
+        self._deferred_blob_paths: set[str] = set()
+        # Stashed blob paths keyed by page_id (survives external page renames).
+        self._retry_blobs_after_page: dict[str, set[str]] = {}
+        self._blob_retry_counts: dict[str, int] = {}
+        self._blob_retry_handles: dict[str, asyncio.TimerHandle] = {}
+
         self.fs_watcher = FolderWatcher(
             self.repo_root,
             on_diff=self._on_folder_diff,
@@ -204,7 +226,7 @@ class ProjectFolderManager:
             initial_fingerprints={
                 rel: entry.fingerprint for rel, entry in self.disk_index.items()
             },
-            file_filter=self._is_canvas_file_allowed,
+            file_filter=self._is_watched_file_allowed,
             dir_filter=self._is_dir_allowed,
             max_entries=MAX_WALK_ENTRIES,
         )
@@ -240,6 +262,102 @@ class ProjectFolderManager:
             return False
         return not matches_exclude(name, rel_path, self._exclude_patterns)
 
+    def _is_watched_file_allowed(self, rel_path: str) -> bool:
+        return self._is_canvas_file_allowed(rel_path) or (
+            canonical_key(rel_path) in self._tracked_blob_keys
+        )
+
+    def _canonical_tracked_path(self, rel_path: str) -> str | None:
+        if rel_path in self._tracked_blob_paths:
+            return rel_path
+        key = canonical_key(rel_path)
+        for tracked in self._tracked_blob_paths:
+            if canonical_key(tracked) == key:
+                return tracked
+        return None
+
+    def _compute_tracked_blob_paths(self) -> frozenset[str]:
+        paths: set[str] = set()
+        for note in self.store.find(type=DrawioNote):
+            rel = note.diagram_path
+            if not isinstance(rel, str) or not rel:
+                continue
+            try:
+                check_media_path(rel)
+            except UnsafePath:
+                continue
+            paths.add(rel)
+        return frozenset(paths)
+
+    def _cancel_blob_retry(self, rel: str) -> None:
+        handle = self._blob_retry_handles.pop(rel, None)
+        if handle is not None:
+            handle.cancel()
+        self._blob_retry_counts.pop(rel, None)
+
+    def _cancel_all_blob_retries(self) -> None:
+        for handle in self._blob_retry_handles.values():
+            handle.cancel()
+        self._blob_retry_handles.clear()
+        self._blob_retry_counts.clear()
+
+    def _schedule_blob_check(self, paths: set[str]) -> None:
+        if not paths:
+            return
+        if self._blob_updates_enabled:
+            self.fs_watcher.invalidate(paths)
+        else:
+            self._deferred_blob_paths.update(paths)
+
+    def _enable_blob_updates(self) -> None:
+        if self._blob_updates_enabled:
+            return
+        self._blob_updates_enabled = True
+        to_check = (self._deferred_blob_paths | set(self._tracked_blob_paths)) & set(
+            self._tracked_blob_paths
+        )
+        self._deferred_blob_paths.clear()
+        if to_check:
+            self.fs_watcher.invalidate(to_check)
+
+    def _blob_paths_touched_by_delta(self, applied: Delta) -> set[str]:
+        touched: set[str] = set()
+        for change in applied.changes():
+            if change.is_delete():
+                continue
+            entity = self.store.find_one(id=change.entity_id)
+            if isinstance(entity, DrawioNote) and entity.diagram_path:
+                if change.is_create() or "content" in change.forward_component:
+                    touched.add(entity.diagram_path)
+        return touched
+
+    def _sync_tracked_blobs_after_delta(
+        self,
+        prev_blobs: frozenset[str],
+        applied: Delta,
+        *,
+        schedule_check: bool = True,
+    ) -> set[str]:
+        current = self._compute_tracked_blob_paths()
+        self._tracked_blob_paths = current
+        self._tracked_blob_keys = frozenset(canonical_key(p) for p in current)
+        for removed in prev_blobs - current:
+            self._cancel_blob_retry(removed)
+            self._deferred_blob_paths.discard(removed)
+            self.fs_watcher.record_delete(removed)
+        for change in applied.changes():
+            if (
+                change.is_delete()
+                and change.reverse_component.get("type_name") == "Page"
+            ):
+                self._retry_blobs_after_page.pop(change.entity_id, None)
+        added = set(current - prev_blobs)
+        touched = self._blob_paths_touched_by_delta(applied)
+        to_check = (added | touched) & set(current)
+        if schedule_check and to_check:
+            self._schedule_blob_check(to_check)
+        return to_check
+
     # -- Change stream (external disk changes → SSE) ---------------------------
 
     async def deltas_stream(self) -> AsyncGenerator[dict[str, Any]]:
@@ -250,6 +368,7 @@ class ProjectFolderManager:
             raise RuntimeError("Already subscribed — only one subscriber supported")
 
         self._delta_queue = asyncio.Queue()
+        self._enable_blob_updates()
         try:
             if not self._pending_delta.is_empty():
                 delta_dict = self._pending_delta.asdict()
@@ -285,6 +404,7 @@ class ProjectFolderManager:
         try:
             self.close_stream()
             await self.fs_watcher.stop_watching()
+            self._cancel_all_blob_retries()
         finally:
             await self.backup_service.close()
 
@@ -414,10 +534,12 @@ class ProjectFolderManager:
             self.notify_state_changed()
             try:
                 delta = Delta.from_data(delta_data)
+                prev_blobs = self._tracked_blob_paths
                 self._assert_valid_page_paths(delta)
                 applied = self.store.apply_delta(delta)
                 try:
                     await self._write_applied_delta(applied)
+                    self._sync_tracked_blobs_after_delta(prev_blobs, applied)
                     return applied
                 except BaseException:
                     self.store.apply_delta(applied.reversed())
@@ -447,6 +569,7 @@ class ProjectFolderManager:
             self.state["saving"] = True
             self.notify_state_changed()
             succeeded_targets: list[str] = []
+            prev_blobs = self._tracked_blob_paths
             try:
                 if pre_serialized is None:
                     self._assert_valid_post_apply_page_paths(applied)
@@ -455,6 +578,7 @@ class ProjectFolderManager:
                     pre_serialized=pre_serialized,
                     return_succeeded_targets=succeeded_targets,
                 )
+                self._sync_tracked_blobs_after_delta(prev_blobs, applied)
             except BaseException:
                 log.exception(
                     "Failed to persist WSSS delta for project %s; rolling back",
@@ -743,23 +867,48 @@ class ProjectFolderManager:
             self.notify_state_changed()
 
     async def _on_folder_diff(self, diff: FolderDiff) -> set[str]:
-        """FolderWatcher callback: parse changed files off-thread, then reconcile."""
+        """FolderWatcher callback: reconcile canvases first, then tracked blobs."""
         if diff.root_missing:
             async with self.mutation_lock:
                 if self._reconciler.record_root_missing():
                     self.notify_state_changed()
             return set()
 
-        files_to_parse = dict(diff.changed)
-        if diff.full:
+        canvas_changed = {
+            rel: fp
+            for rel, fp in diff.changed.items()
+            if self._is_canvas_file_allowed(rel)
+        }
+        canvas_deleted = {
+            rel for rel in diff.deleted if self._is_canvas_file_allowed(rel)
+        }
+        blob_changed: set[str] = set()
+        for rel in diff.changed:
+            if not self._is_canvas_file_allowed(rel):
+                canonical_rel = self._canonical_tracked_path(rel)
+                if canonical_rel is not None:
+                    blob_changed.add(canonical_rel)
+        canvas_diff = FolderDiff(
+            full=diff.full,
+            root_missing=diff.root_missing,
+            changed=canvas_changed,
+            deleted=canvas_deleted,
+            incomplete_dirs=diff.incomplete_dirs,
+            complete_dirs=diff.complete_dirs,
+            seen_dirs=diff.seen_dirs,
+        )
+
+        files_to_parse = dict(canvas_changed)
+        if canvas_diff.full:
             for rel, entry in self.disk_index.items():
-                if rel in diff.deleted or rel in files_to_parse:
+                if rel in canvas_deleted or rel in files_to_parse:
                     continue
                 if entry.read_error is not None or entry.role == "duplicate":
                     if rel in self.fs_watcher.fingerprints:
                         files_to_parse[rel] = self.fs_watcher.fingerprints[rel]
 
         touched: set[str] = set()
+        stashed_blobs_for_reconciled_pages: set[str] = set()
         self._parse_touched = touched
         try:
             batch = (
@@ -770,11 +919,30 @@ class ProjectFolderManager:
                 else ParsedBatch()
             )
             async with self.mutation_lock:
+                prev_blobs = self._tracked_blob_paths
                 applied, affected_pages, retry_paths, problems_changed = (
-                    self._reconciler.reconcile(diff, batch, skipped_paths=touched)
+                    self._reconciler.reconcile(
+                        canvas_diff, batch, skipped_paths=touched
+                    )
                 )
                 if affected_pages:
                     self.backup_service.mark_pages_changed(affected_pages)
+                self._sync_tracked_blobs_after_delta(
+                    prev_blobs, applied, schedule_check=False
+                )
+                for owner_rel in canvas_changed:
+                    entry = self.disk_index.get(owner_rel)
+                    if (
+                        entry is not None
+                        and entry.role == "owner"
+                        and entry.read_error is None
+                        and entry.ids
+                        and owner_rel not in self.state["problems"]
+                    ):
+                        page_id = entry.ids[0]
+                        stashed_blobs_for_reconciled_pages |= (
+                            self._retry_blobs_after_page.pop(page_id, set())
+                        )
                 if problems_changed:
                     self.notify_state_changed()
         finally:
@@ -782,4 +950,162 @@ class ProjectFolderManager:
 
         if not applied.is_empty():
             self._emit_delta(applied)
+
+        blobs_to_check = (blob_changed | stashed_blobs_for_reconciled_pages) & set(
+            self._tracked_blob_paths
+        )
+        if blobs_to_check:
+            if self._blob_updates_enabled:
+                await self._reconcile_blob_changes(blobs_to_check)
+            else:
+                self._deferred_blob_paths.update(blobs_to_check)
+
         return retry_paths | touched
+
+    async def _apply_and_replace_expect_locked(
+        self,
+        page_delta: Delta,
+        page_id: str,
+        owner_rel: str,
+        expected_fp: Fingerprint,
+    ) -> Delta | None:
+        """Apply a single-page background update using atomic compare-and-swap."""
+        applied = self.store.apply_delta(page_delta)
+        try:
+            serialized = self._serialize_page(page_id)
+            if serialized is None:
+                self.store.apply_delta(applied.reversed())
+                return None
+            page_path, data, ids = serialized
+            if page_path != owner_rel:
+                self.store.apply_delta(applied.reversed())
+                return None
+
+            def _cas_write() -> Fingerprint:
+                abs_path = resolve_in_root(self.repo_root, owner_rel)
+                return atomic_replace(abs_path, data, expect=expected_fp)
+
+            new_fp = await asyncio.to_thread(_cas_write)
+            self._own(owner_rel, new_fp, ids)
+            self.backup_service.mark_pages_changed({page_id})
+            return applied
+        except Conflict:
+            self.store.apply_delta(applied.reversed())
+            self.fs_watcher.invalidate({owner_rel})
+            return None
+        except Exception:
+            self.store.apply_delta(applied.reversed())
+            raise
+
+    def _schedule_delayed_blob_retry(self, rel: str) -> None:
+        attempt = self._blob_retry_counts.get(rel, 0)
+        if attempt >= len(_BLOB_RETRY_DELAYS_S):
+            log.warning(
+                "Giving up delayed blob refresh for %r after %d attempts",
+                rel,
+                attempt,
+            )
+            self._cancel_blob_retry(rel)
+            return
+        delay = _BLOB_RETRY_DELAYS_S[attempt]
+        self._blob_retry_counts[rel] = attempt + 1
+        existing = self._blob_retry_handles.pop(rel, None)
+        if existing is not None:
+            existing.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def _fire() -> None:
+            self._blob_retry_handles.pop(rel, None)
+            if rel in self._tracked_blob_paths:
+                self.fs_watcher.invalidate({rel})
+
+        self._blob_retry_handles[rel] = loop.call_later(delay, _fire)
+
+    async def _reconcile_blob_changes(self, blob_paths: set[str]) -> None:
+        """Hash changed tracked diagram files and update referencing notes safely."""
+        committed_delta = Delta()
+        try:
+            for rel in sorted(blob_paths):
+                if rel not in self._tracked_blob_paths:
+                    continue
+                try:
+                    refreshed = await self.file_storage.refresh_file(rel)
+                except UnsafePath as exc:
+                    log.warning("Skipping unsafe blob path %r: %s", rel, exc)
+                    self._cancel_blob_retry(rel)
+                    continue
+                except Exception as exc:
+                    log.warning("Transient error refreshing blob %r: %s", rel, exc)
+                    self._schedule_delayed_blob_retry(rel)
+                    continue
+
+                self._cancel_blob_retry(rel)
+                if refreshed is None:
+                    continue
+                new_hash, _fp = refreshed
+
+                async with self.mutation_lock:
+                    notes_by_page: dict[str, list[DrawioNote]] = {}
+                    for note in self.store.find(type=DrawioNote):
+                        if note.diagram_path == rel and note.diagram_hash != new_hash:
+                            notes_by_page.setdefault(note.parent_id, []).append(note)
+                    if not notes_by_page:
+                        continue
+
+                    owners_by_page_id: dict[str, tuple[str, DiskEntry]] = {
+                        entry.ids[0]: (owner_rel, entry)
+                        for owner_rel, entry in self.disk_index.items()
+                        if entry.role == "owner" and entry.ids
+                    }
+
+                    for page_id, notes_to_update in notes_by_page.items():
+                        owner_info = owners_by_page_id.get(page_id)
+                        if owner_info is None:
+                            self._retry_blobs_after_page.setdefault(page_id, set()).add(
+                                rel
+                            )
+                            continue
+                        owner_rel, entry = owner_info
+                        if (
+                            entry.read_error is not None
+                            or entry.fingerprint is None
+                            or owner_rel in self.state["problems"]
+                        ):
+                            self._retry_blobs_after_page.setdefault(page_id, set()).add(
+                                rel
+                            )
+                            continue
+
+                        changes: list[Change] = []
+                        for note in notes_to_update:
+                            updated = copy.deepcopy(note)
+                            updated.content = {**dict(note.content), "hash": new_hash}
+                            changes.append(Change.update(note, updated))
+                        page_delta = Delta.from_changes(changes)
+                        try:
+                            applied = await self._apply_and_replace_expect_locked(
+                                page_delta, page_id, owner_rel, entry.fingerprint
+                            )
+                        except Exception as exc:
+                            log.warning(
+                                "Failed persisting blob hash update for %r on %r: %s",
+                                rel,
+                                owner_rel,
+                                exc,
+                            )
+                            self._schedule_delayed_blob_retry(rel)
+                            continue
+
+                        if applied is None:
+                            self._retry_blobs_after_page.setdefault(page_id, set()).add(
+                                rel
+                            )
+                            continue
+
+                        committed_delta.merge_with_priority(applied)
+        finally:
+            if not committed_delta.is_empty():
+                self._emit_delta(committed_delta)

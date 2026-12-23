@@ -1,6 +1,11 @@
 import { DEFAULT_NOTE_WIDTH, DEFAULT_NOTE_HEIGHT, DEFAULT_FONT_STRING, MAX_NOTE_WIDTH, ALIGNMENT_GRID_UNIT, PREFERRED_TEXT_NOTE_ASPECT_RATIO, MIN_NOTE_WIDTH, MIN_NOTE_HEIGHT } from "@/app/constants";
 import { imageGeometryToFitAre } from "@/views/note/util";
 import { Note } from "@/model/Note";
+import {
+    DEFAULT_DRAWIO_NOTE_HEIGHT,
+    DEFAULT_DRAWIO_NOTE_WIDTH,
+    DrawioNote,
+} from "@/extensions/drawio/DrawioNote";
 import { TextLayout, EMPTY_TOKEN, truncateText } from "@/app/util";
 import { Rectangle } from "sivkit/primitives/Rectangle";
 import { Size } from "sivkit/primitives/Size";
@@ -218,6 +223,15 @@ export function minimalNonelidedSize(note: Note): Size {
     /** Do a binary search to get the minimal note size */
     let defaultNoteSize = new Size([DEFAULT_NOTE_WIDTH, DEFAULT_NOTE_HEIGHT]);
     let noteFont = DEFAULT_FONT_STRING;
+
+    // Preserve diagram dimensions instead of shrinking to plain text note bounds.
+    if (note instanceof DrawioNote) {
+        const rect = note.rect();
+        if (rect.width > 0 && rect.height > 0) {
+            return rect.size();
+        }
+        return new Size([DEFAULT_DRAWIO_NOTE_WIDTH, DEFAULT_DRAWIO_NOTE_HEIGHT]);
+    }
 
     // If it's a note with just an image - fit to the image (if no image - default size)
     if (note.content.image && !note.content.text) {

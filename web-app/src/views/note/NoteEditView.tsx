@@ -14,6 +14,7 @@ import { extractImageDimensions } from 'sivkit/util/media';
 import { NoteEditViewState } from "@/views/note/NoteEditViewState";
 import { Point2D } from 'sivkit/primitives/Point2D';
 import { pageActions } from '@/actions/page';
+import { DrawioNote } from '@/extensions/drawio/DrawioNote';
 
 let log = getLogger('EditComponent');
 
@@ -214,6 +215,15 @@ const NoteEditView: React.FC<EditComponentProps> = observer((
   };
 
   const bakeNoteAndSave = () => {
+    // Defense-in-depth: never reconstruct/overwrite DrawioNote content from CardNote fields.
+    if (state.targetNote instanceof DrawioNote) {
+      log.warning('Refusing to save DrawioNote through generic NoteEditView');
+      const currentPageVS = pamet.appViewState.currentPageViewState;
+      if (currentPageVS) {
+        pageActions.closeNoteEditWindow(currentPageVS);
+      }
+      return;
+    }
     // Deep copy to avoid mutating state directly
     let data = noteData.current
 

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src data: blob:; font-src 'self' data:; connect-src 'none'; frame-src 'none'; worker-src 'none';"
+  />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1200px;
+      height: 900px;
+      overflow: hidden;
+      background: transparent;
+    }
+    #host {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 1200px;
+      height: 900px;
+      visibility: hidden;
+    }
+  </style>
+  <script>
+    // Lock all draw.io resource paths to inert local prefixes so viewer-static.min.js
+    // never constructs external CDN URLs (and CSP connect-src 'none' enforces it).
+    window.PROXY_URL = './_offline/proxy';
+    window.STYLE_PATH = './_offline/styles';
+    window.SHAPES_PATH = './_offline/shapes';
+    window.STENCIL_PATH = './_offline/stencils';
+    window.DRAW_MATH_URL = './_offline/math';
+    window.GRAPH_IMAGE_PATH = './_offline/img';
+    window.mxImageBasePath = './_offline/mxgraph/images';
+    window.mxBasePath = './_offline/mxgraph/';
+    window.mxLoadResources = false;
+    window.mxLoadStylesheets = false;
+  </script>
+  <script src="./viewer-static.min.js"></script>
+  <script src="./stencils.min.js"></script>
+</head>
+<body>
+  <div id="host"></div>
+  <script>
+    (function () {
+      var host = document.getElementById('host');
+      var serializer = new XMLSerializer();
+
+      // Disable dynamic external resource fetching; all built-in stencils come from stencils.min.js.
+      if (window.GraphViewer) {
+        GraphViewer.useLocalStorage = false;
+        GraphViewer.prototype.checkVisibleState = false;
+      }
+
+      function renderDiagram(xml, theme) {
+        host.innerHTML = '';
+        var container = document.createElement('div');
+        container.style.width = '1200px';
+        container.style.height = '900px';
+        host.appendChild(container);
+
+        var xmlDoc = mxUtils.parseXml(xml);
+        if (!xmlDoc || !xmlDoc.documentElement) {
+          throw new Error('Invalid draw.io XML');
+        }
+        var parseErr = xmlDoc.getElementsByTagName('parsererror');
+        if (parseErr && parseErr.length > 0) {
+          throw new Error('Malformed draw.io XML');
+        }
+
+        var config = {
+          highlight: '#0000ff',
+          nav: false,
+          resize: false,
+          lightbox: false,
+          toolbar: null,
+          'dark-mode': theme === 'dark' ? 'dark' : 'light',
+          xml: xml,
+        };
+
+        var viewer = new GraphViewer(container, xmlDoc.documentElement, config);
+        var graph = viewer && viewer.graph;
+        if (!graph) {
+          throw new Error('Draw.io GraphViewer failed to initialize');
+        }
+
+        var svgNode = null;
+        if (typeof graph.getSvg === 'function') {
+          var bg = theme === 'dark' ? '#1e1e1e' : null;
+          svgNode = graph.getSvg(bg, 1, 8, false, true, true, true);
+        }
+        if (!svgNode) {
+          svgNode = container.querySelector('svg');
+        }
+        if (!svgNode) {
+          throw new Error('Draw.io viewer produced no SVG output');
+        }
+
+        var width = parseFloat(svgNode.getAttribute('width') || '0');
+        var height = parseFloat(svgNode.getAttribute('height') || '0');
+        if ((!width || !height) && svgNode.getAttribute('viewBox')) {
+          var vb = svgNode.getAttribute('viewBox').trim().split(/[\s,]+/).map(Number);
+          if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
+            width = vb[2];
+            height = vb[3];
+            svgNode.setAttribute('width', String(width));
+            svgNode.setAttribute('height', String(height));
+          }
+        }
+        if (!width || !height) {
+          var bounds = graph.getGraphBounds ? graph.getGraphBounds() : null;
+          width = bounds && bounds.width > 0 ? Math.ceil(bounds.width + 16) : 400;
+          height = bounds && bounds.height > 0 ? Math.ceil(bounds.height + 16) : 300;
+          svgNode.setAttribute('width', String(width));
+          svgNode.setAttribute('height', String(height));
+        }
+
+        var svgStr = serializer.serializeToString(svgNode);
+        host.innerHTML = '';
+        return { svg: svgStr, width: Math.ceil(width), height: Math.ceil(height) };
+      }
+
+      window.addEventListener('message', function (event) {
+        var msg = event.data;
+        if (!msg || typeof msg !== 'object' || msg.type !== 'drawio:render') {
+          return;
+        }
+        var id = msg.id;
+        try {
+          var result = renderDiagram(String(msg.xml || ''), msg.theme === 'dark' ? 'dark' : 'light');
+          window.parent.postMessage({
+            type: 'drawio:result',
+            id: id,
+            ok: true,
+            svg: result.svg,
+            width: result.width,
+            height: result.height,
+          }, '*');
+        } catch (err) {
+          host.innerHTML = '';
+          window.parent.postMessage({
+            type: 'drawio:result',
+            id: id,
+            ok: false,
+            error: err && err.message ? err.message : String(err),
+          }, '*');
+        }
+      });
+
+      window.parent.postMessage({ type: 'drawio:ready' }, '*');
+    })();
+  </script>
+</body>
+</html>
