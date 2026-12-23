@@ -194,4 +194,233 @@ describe("SivKit SessionController, Webview Replica Sync, Undo/Redo & MCP HTTP",
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });
+
+  it("automatically tracks MCP clientInfo per session, persists lastAgent across reload, and migrates saved ACP bindings", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "pamet-gr-agent-id-"));
+    const storageRoot = path.join(tmp, "storage");
+    const docPath = path.join(tmp, "notes.md");
+    await fs.writeFile(docPath, "# Notes\n\nHello.\n", "utf8");
+
+    const controller = new SessionController("notes", storageRoot, docPath, {
+      isDocumentDirty: () => false,
+      allowedRepo: async () => true,
+      getAcpPresets: async () => [
+        {
+          id: "copilot",
+          label: "Copilot CLI",
+          transport: "stdio",
+          command: "copilot",
+          args: ["--acp"],
+          available: true,
+        },
+      ],
+      getWorkspaceCwd: () => tmp,
+    });
+
+    const mcp = new McpHttpServer(
+      { name: "pamet-guided-review-test", version: "0.1.0" },
+      [
+        {
+          name: "guidedReview_addComment",
+          description: "Add comment",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+      new Map<string, McpToolHandler>([
+        [
+          "guidedReview_addComment",
+          async (args, _signal, context) => {
+            controller.notifyExternalMcpActivity(context);
+            return controller.addComment(String(args.markdown ?? ""));
+          },
+        ],
+      ]),
+    );
+
+    const replica = new ReviewReplicaStore();
+
+    try {
+      await controller.initialize();
+      controller.attachWebview({
+        postMessage: (msg: HostToWebviewMessage) => {
+          if (msg.type === "store.snapshot") replica.applySnapshot(msg);
+          else if (msg.type === "store.delta") replica.applyDeltaMessage(msg);
+        },
+      });
+
+      const port = await mcp.start(0);
+      const url = `http://127.0.0.1:${port}/mcp`;
+
+      // Client A initializes with clientInfo and receives an Mcp-Session-Id header
+      const initA = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            clientInfo: { name: "claude-code", version: "2.1.0" },
+          },
+        }),
+      });
+      expect(initA.status).toBe(200);
+      const sidA = initA.headers.get("mcp-session-id");
+      expect(sidA).toBeTruthy();
+
+      // Client B initializes separately with a different clientInfo
+      const initB = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            clientInfo: { name: "codex-cli", version: "0.9.5" },
+          },
+        }),
+      });
+      const sidB = initB.headers.get("mcp-session-id");
+      expect(sidB).toBeTruthy();
+      expect(sidB).not.toBe(sidA);
+
+      // Tool call with Client A's Mcp-Session-Id attributes to claude-code (NOT codex-cli!)
+      const callA = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": sidA!,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "guidedReview_addComment",
+            arguments: { markdown: "From Claude" },
+          },
+        }),
+      });
+      expect(callA.status).toBe(200);
+      expect(replica.session?.lastAgent?.kind).toBe("mcp");
+      expect(replica.session?.lastAgent?.label).toBe("claude-code");
+      expect(replica.session?.lastAgent?.version).toBe("2.1.0");
+
+      // Dismissing hides the reminder; switching to Client B resurfaces it automatically
+      controller.dismissLastAgentHint();
+      expect(replica.session?.data.last_agent_hint_dismissed).toBe(true);
+
+      const callB = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": sidB!,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "guidedReview_addComment",
+            arguments: { markdown: "From Codex" },
+          },
+        }),
+      });
+      expect(callB.status).toBe(200);
+      expect(replica.session?.lastAgent?.label).toBe("codex-cli");
+      expect(replica.session?.data.last_agent_hint_dismissed).toBe(false);
+
+      // DELETE cleans up session cleanly with 200
+      const delRes = await fetch(url, {
+        method: "DELETE",
+        headers: { "Mcp-Session-Id": sidA! },
+      });
+      expect(delRes.status).toBe(200);
+
+      // Wait briefly for persisted write and reload in a fresh SessionController
+      await controller.setPinned(true);
+      controller.dispose();
+
+      const reloaded = new SessionController("notes", storageRoot, docPath, {
+        isDocumentDirty: () => false,
+        allowedRepo: async () => true,
+        getAcpPresets: async () => [],
+        getWorkspaceCwd: () => tmp,
+      });
+      try {
+        await reloaded.initialize();
+        const replica2 = new ReviewReplicaStore();
+        reloaded.attachWebview({
+          postMessage: (msg: HostToWebviewMessage) => {
+            if (msg.type === "store.snapshot") replica2.applySnapshot(msg);
+            else if (msg.type === "store.delta") replica2.applyDeltaMessage(msg);
+          },
+        });
+        expect(replica2.session?.lastAgent?.kind).toBe("mcp");
+        expect(replica2.session?.lastAgent?.label).toBe("codex-cli");
+      } finally {
+        reloaded.dispose();
+      }
+
+      // Legacy session with only acpBinding (no lastAgent) synthesizes an ACP resume hint on load
+      const legacyDir = path.join(storageRoot, "legacy-acp");
+      await fs.mkdir(legacyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(legacyDir, "suggestions.json"),
+        JSON.stringify({
+          version: 2,
+          nextId: 1,
+          suggestions: [],
+          document: docPath,
+          acpBinding: { agentId: "copilot", sessionId: "acp-sess-99" },
+        }),
+        "utf8",
+      );
+      const legacyCtrl = new SessionController(
+        "legacy-acp",
+        storageRoot,
+        docPath,
+        {
+          isDocumentDirty: () => false,
+          allowedRepo: async () => true,
+          getAcpPresets: async () => [
+            {
+              id: "copilot",
+              label: "Copilot CLI",
+              transport: "stdio",
+              command: "copilot",
+              args: ["--acp"],
+              available: true,
+            },
+          ],
+          getWorkspaceCwd: () => tmp,
+        },
+      );
+      try {
+        await legacyCtrl.initialize();
+        const replica3 = new ReviewReplicaStore();
+        legacyCtrl.attachWebview({
+          postMessage: (msg: HostToWebviewMessage) => {
+            if (msg.type === "store.snapshot") replica3.applySnapshot(msg);
+            else if (msg.type === "store.delta") replica3.applyDeltaMessage(msg);
+          },
+        });
+        expect(replica3.session?.lastAgent).toMatchObject({
+          kind: "acp",
+          label: "Copilot CLI",
+          agentId: "copilot",
+          sessionId: "acp-sess-99",
+        });
+      } finally {
+        legacyCtrl.dispose();
+      }
+    } finally {
+      await mcp.stop();
+      controller.dispose();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

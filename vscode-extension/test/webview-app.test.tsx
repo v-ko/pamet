@@ -83,7 +83,8 @@ describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards 
                 workspaceMatch: true,
               },
             ]),
-            t3_suggested_thread_json: null,
+            last_agent_json: null,
+            last_agent_hint_dismissed: false,
             pending_request_json: null,
             delivered_request_id: null,
             can_undo: false,
@@ -248,7 +249,8 @@ describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards 
               t3_status: "disconnected",
               t3_error: null,
               t3_threads_json: "[]",
-              t3_suggested_thread_json: null,
+              last_agent_json: null,
+              last_agent_hint_dismissed: false,
               pending_request_json: null,
               delivered_request_id: null,
               can_undo: true,
@@ -317,5 +319,136 @@ describe("Declarative Webview UI (SplitLayout + 2D dot + Document + Delta Cards 
     } finally {
       (globalThis as Record<string, unknown>).acquireVsCodeApi = origAcquire;
     }
+  });
+
+  it("renders ACP Resume and MCP poke reminder + Copy prompt banners", async () => {
+    const replica = new ReviewReplicaStore();
+    const local = new LocalReviewViewState({
+      documentWidthPct: 60,
+      chatHeightPx: 240,
+      chatCollapsed: false,
+      chatMode: "chat",
+    });
+    const registry = new AnchorRegistry();
+    const callSpy = vi.fn().mockResolvedValue({ ok: true });
+    const fakeHost = {
+      call: callSpy,
+      loadUiState: () => ({}),
+      saveUiState: vi.fn(),
+      onStoreMessages: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as HostClient;
+
+    const docSource = "# Plan\n\nBody.\n";
+    const applySession = (seq: number, overrides: Record<string, unknown>) => {
+      replica.applySnapshot({
+        type: "store.snapshot",
+        session: "plan",
+        seq,
+        entities: [
+          {
+            typeName: "ReviewSession",
+            data: {
+              id: "session:plan",
+              parent_id: "",
+              type_name: "ReviewSession",
+              session_name: "plan",
+              document_uri: "/workspace/plan.md",
+              document_name: "plan.md",
+              next_suggestion_number: 1,
+              pinned: false,
+              agent_state: "away",
+              agent_since: Date.now(),
+              acp_agent_id: null,
+              acp_agent_label: null,
+              acp_session_id: null,
+              acp_status: "disconnected",
+              acp_error: null,
+              acp_presets_json: "[]",
+              t3_connected: true,
+              t3_thread_id: null,
+              t3_thread_title: null,
+              t3_status: "disconnected",
+              t3_error: null,
+              t3_threads_json: "[]",
+              last_agent_json: null,
+              last_agent_hint_dismissed: false,
+              pending_request_json: null,
+              delivered_request_id: null,
+              can_undo: false,
+              can_redo: false,
+              undo_label: null,
+              redo_label: null,
+              ...overrides,
+            },
+          },
+          {
+            typeName: "DocumentResource",
+            data: {
+              id: DOCUMENT_ENTITY_ID,
+              parent_id: "session:plan",
+              type_name: "DocumentResource",
+              uri: "/workspace/plan.md",
+              source: docSource,
+              content_hash: fnv1a64Hex(docSource),
+              revision: 1,
+              dirty: false,
+              local_assets_json: JSON.stringify({ images: {}, embeds: {} }),
+            },
+          },
+        ],
+      });
+    };
+
+    // 1. ACP resume banner
+    applySession(1, {
+      last_agent_json: JSON.stringify({
+        kind: "acp",
+        label: "Copilot CLI",
+        agentId: "copilot",
+        sessionId: "sess-42",
+        lastSeenAt: new Date().toISOString(),
+      }),
+    });
+
+    render(
+      <App
+        replica={replica}
+        local={local}
+        host={fakeHost}
+        anchorRegistry={registry}
+      />,
+    );
+
+    expect(screen.getByText(/Continue with ACP agent:/i)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    });
+    expect(callSpy).toHaveBeenCalledWith({
+      command: "connectAcp",
+      agentId: "copilot",
+      sessionId: "sess-42",
+    });
+
+    // 2. External MCP reminder banner + Copy prompt + Dismiss
+    act(() => {
+      applySession(2, {
+        last_agent_json: JSON.stringify({
+          kind: "mcp",
+          label: "claude-code",
+          version: "2.1.0",
+          lastSeenAt: new Date().toISOString(),
+        }),
+      });
+    });
+    expect(screen.getByText(/claude-code/i)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy prompt" }));
+    });
+    expect(callSpy).toHaveBeenCalledWith({ command: "copyReconnectPrompt" });
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("Dismiss last agent reminder"));
+    });
+    expect(callSpy).toHaveBeenCalledWith({ command: "dismissLastAgentHint" });
   });
 });

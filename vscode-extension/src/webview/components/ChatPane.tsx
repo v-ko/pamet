@@ -11,7 +11,7 @@
  *   Suggest/Send + Cancel controls.
  */
 
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { observer } from "mobx-react-lite";
 import { ChatThread } from "@misli/chat-ui";
 import type { ReviewReplicaStore } from "../store/ReviewReplicaStore";
@@ -46,6 +46,13 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
     const isT3Connecting = isT3Attached && session?.data.t3_status === "connecting";
     const isAcpRunning = session?.data.acp_status === "running";
     const isAcpConnecting = session?.data.acp_status === "connecting";
+    const isAcpConnected =
+      session?.data.acp_status === "ready" ||
+      isAcpRunning ||
+      isAcpConnecting;
+    const isMcpActive =
+      session?.data.agent_state === "listening" ||
+      session?.data.agent_state === "working";
     // When attached to a T3 thread mid-turn, allow queuing another message alongside Cancel!
     const inputDisabled =
       isAcpRunning ||
@@ -54,7 +61,16 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
       Boolean(pendingRequest) ||
       local.isBusy("sendPrompt");
     const canCancel = isAcpRunning || isT3Running || Boolean(pendingRequest);
-    const suggestedT3 = session?.t3SuggestedThread ?? null;
+    const lastAgent = session?.lastAgent ?? null;
+    const [copiedReconnect, setCopiedReconnect] = useState(false);
+
+    const showLastAgentHint = Boolean(
+      lastAgent &&
+        !isT3Attached &&
+        !isAcpConnected &&
+        !isMcpActive &&
+        !session?.data.last_agent_hint_dismissed,
+    );
 
     const chatMessages = useMemo(
       () => messages.map((m) => m.asChatMessage),
@@ -164,33 +180,93 @@ export const ChatPane: React.FC<ChatPaneProps> = observer(
 
         {!local.chatCollapsed && (
           <div ref={replyRef} className="pr-chat-body">
-              {suggestedT3 && !isT3Attached && (
-                <div className="pr-t3-suggest-banner">
-                  <span>
-                    Active T3 thread detected: <strong>{suggestedT3.title}</strong>
+              {showLastAgentHint && lastAgent && (
+                <div className="pr-last-agent-banner">
+                  <span className="pr-last-agent-text">
+                    {lastAgent.kind === "acp" && (
+                      <>
+                        Continue with ACP agent:{" "}
+                        <strong>{lastAgent.label}</strong>
+                      </>
+                    )}
+                    {lastAgent.kind === "t3" && (
+                      <>
+                        Last T3 thread: <strong>{lastAgent.label}</strong>
+                      </>
+                    )}
+                    {(lastAgent.kind === "mcp" ||
+                      lastAgent.kind === "vscode-lm") && (
+                      <>
+                        Last connected: <strong>{lastAgent.label}</strong>
+                        {lastAgent.version ? ` v${lastAgent.version}` : ""} —
+                        poke it to reconnect via MCP
+                      </>
+                    )}
                   </span>
                   <div className="pr-btn-group">
-                    <button
-                      type="button"
-                      className="pr-btn pr-btn-primary pr-btn-sm"
-                      onClick={() =>
-                        void runHostProcedure(local, "agent", () =>
-                          host.call({
-                            command: "attachT3Thread",
-                            threadId: suggestedT3.threadId,
-                          }),
-                        )
-                      }
-                    >
-                      Attach
-                    </button>
+                    {lastAgent.kind === "acp" && lastAgent.agentId && (
+                      <button
+                        type="button"
+                        className="pr-btn pr-btn-primary pr-btn-sm"
+                        disabled={local.isBusy("agent")}
+                        onClick={() =>
+                          void runHostProcedure(local, "agent", () =>
+                            host.call({
+                              command: "connectAcp",
+                              agentId: lastAgent.agentId!,
+                              ...(lastAgent.sessionId && {
+                                sessionId: lastAgent.sessionId,
+                              }),
+                            }),
+                          )
+                        }
+                      >
+                        Resume
+                      </button>
+                    )}
+                    {lastAgent.kind === "t3" && lastAgent.threadId && (
+                      <button
+                        type="button"
+                        className="pr-btn pr-btn-primary pr-btn-sm"
+                        disabled={
+                          !session?.data.t3_connected || local.isBusy("agent")
+                        }
+                        onClick={() =>
+                          void runHostProcedure(local, "agent", () =>
+                            host.call({
+                              command: "attachT3Thread",
+                              threadId: lastAgent.threadId!,
+                            }),
+                          )
+                        }
+                      >
+                        Attach
+                      </button>
+                    )}
+                    {(lastAgent.kind === "mcp" ||
+                      lastAgent.kind === "vscode-lm") && (
+                      <button
+                        type="button"
+                        className="pr-btn pr-btn-sm"
+                        onClick={() => {
+                          void host
+                            .call({ command: "copyReconnectPrompt" })
+                            .then(() => {
+                              setCopiedReconnect(true);
+                              setTimeout(() => setCopiedReconnect(false), 1800);
+                            });
+                        }}
+                      >
+                        {copiedReconnect ? "Copied" : "Copy prompt"}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="pr-btn pr-btn-ghost pr-btn-sm"
                       onClick={() =>
-                        void host.call({ command: "dismissT3Suggestion" })
+                        void host.call({ command: "dismissLastAgentHint" })
                       }
-                      aria-label="Dismiss T3 suggestion"
+                      aria-label="Dismiss last agent reminder"
                     >
                       ×
                     </button>

@@ -16,7 +16,12 @@ import type { AcpAgentPreset, NavigationTargetView } from "@shared/model/types";
 import { SessionController, type SessionHostHooks } from "./SessionController";
 import { SyntaxHighlighter } from "./syntax";
 import { FileWatchers } from "./watchers";
-import { McpHttpServer, type McpToolDefinition, type McpToolHandler } from "./mcpServer";
+import {
+  McpHttpServer,
+  type McpCallContext,
+  type McpToolDefinition,
+  type McpToolHandler,
+} from "./mcpServer";
 import { DEFAULT_ACP_PRESETS, probeAcpPresets } from "./acp/presets";
 import { probeAcpEndpointSessions } from "./acp/AcpClientManager";
 import { T3BridgeManager } from "./t3/T3BridgeManager";
@@ -489,7 +494,11 @@ export class ReviewHost implements vscode.Disposable {
 
   async openSession(
     docPath?: string,
-    opts?: { t3ThreadId?: string; fromExternalMcp?: boolean },
+    opts?: {
+      t3ThreadId?: string;
+      fromExternalMcp?: boolean;
+      mcpContext?: McpCallContext;
+    },
   ): Promise<{ session: string; document: string; t3ThreadId?: string }> {
     const task = this.opening.catch(() => {}).then(async () => {
       let canonicalPath: string | null = null;
@@ -511,7 +520,7 @@ export class ReviewHost implements vscode.Disposable {
           if (opts?.t3ThreadId) {
             await controller.attachT3Thread(opts.t3ThreadId);
           } else if (opts?.fromExternalMcp) {
-            controller.notifyExternalMcpActivity();
+            controller.notifyExternalMcpActivity(opts.mcpContext);
           }
           return {
             session: controller.name,
@@ -549,7 +558,7 @@ export class ReviewHost implements vscode.Disposable {
         await controller.attachT3Thread(opts.t3ThreadId);
       } else {
         if (opts?.fromExternalMcp) {
-          controller.notifyExternalMcpActivity();
+          controller.notifyExternalMcpActivity(opts.mcpContext);
         }
         const defaultAcp = this.vscodeApi.workspace
           .getConfiguration("pametReview")
@@ -956,9 +965,15 @@ export class ReviewHost implements vscode.Disposable {
         return { url };
       }
 
-      case "dismissT3Suggestion":
-        controller.dismissT3Suggestion();
+      case "dismissLastAgentHint":
+        controller.dismissLastAgentHint();
         return { ok: true };
+
+      case "copyReconnectPrompt": {
+        const prompt = `Reconnect to Pamet Guided Review session "${controller.name}" (${controller.docPath}) using guidedReview_openSession and guidedReview_waitForFeedback.`;
+        await this.vscodeApi.env.clipboard.writeText(prompt);
+        return { prompt };
+      }
 
       case "resolvePermission":
         controller.resolvePermission(payload.requestId, payload.optionId);
@@ -1398,13 +1413,17 @@ export class ReviewHost implements vscode.Disposable {
 
     map.set("guidedReview_listSessions", async () => this.listSessions());
 
-    map.set("guidedReview_openSession", async (args) => {
+    map.set("guidedReview_openSession", async (args, _signal, context) => {
       const p = typeof args.path === "string" ? args.path : undefined;
       const t3ThreadId =
         typeof args.t3ThreadId === "string" && args.t3ThreadId.trim()
           ? args.t3ThreadId.trim()
           : undefined;
-      return this.openSession(p, { t3ThreadId, fromExternalMcp: true });
+      return this.openSession(p, {
+        t3ThreadId,
+        fromExternalMcp: true,
+        mcpContext: context,
+      });
     });
 
     map.set("guidedReview_attachT3Thread", async (args) => {
@@ -1414,56 +1433,62 @@ export class ReviewHost implements vscode.Disposable {
       return session.attachT3Thread(threadId);
     });
 
-    map.set("guidedReview_waitForFeedback", async (args, signal) => {
+    map.set("guidedReview_waitForFeedback", async (args, signal, context) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
+      session.notifyExternalMcpActivity(context);
       const timeoutSeconds =
         typeof args.timeoutSeconds === "number" ? args.timeoutSeconds : 1800;
       const includeContent = Boolean(args.includeContent);
       return session.waitForFeedback(timeoutSeconds, includeContent, signal);
     });
 
-    map.set("guidedReview_addSuggestions", async (args) => {
+    map.set("guidedReview_addSuggestions", async (args, _signal, context) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
-      session.notifyExternalMcpActivity();
+      session.notifyExternalMcpActivity(context);
       const list = Array.isArray(args.suggestions) ? args.suggestions : [];
       const index = typeof args.index === "number" ? args.index : 0;
       return session.addSuggestions(list, index);
     });
 
-    map.set("guidedReview_moveSuggestions", async (args) => {
+    map.set("guidedReview_moveSuggestions", async (args, _signal, context) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
+      session.notifyExternalMcpActivity(context);
       const ids = Array.isArray(args.ids) ? args.ids.map(String) : [];
       const index = typeof args.index === "number" ? args.index : 0;
       return session.moveSuggestions(ids, index);
     });
 
-    map.set("guidedReview_removeSuggestions", async (args) => {
+    map.set("guidedReview_removeSuggestions", async (args, _signal, context) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
+      session.notifyExternalMcpActivity(context);
       const ids = Array.isArray(args.ids) ? args.ids.map(String) : [];
       return session.removeSuggestions(ids);
     });
 
-    map.set("guidedReview_listSuggestions", async (args) => {
+    map.set("guidedReview_listSuggestions", async (args, _signal, context) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
+      session.notifyExternalMcpActivity(context);
       const ids = Array.isArray(args.ids) ? args.ids.map(String) : undefined;
       const includeContent =
         args.includeContent === undefined ? true : Boolean(args.includeContent);
       return session.listSuggestions(ids, includeContent);
     });
 
-    map.set("guidedReview_addComment", async (args) => {
+    map.set("guidedReview_addComment", async (args, _signal, context) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
-      session.notifyExternalMcpActivity();
+      session.notifyExternalMcpActivity(context);
       return session.addComment(String(args.markdown ?? ""));
     });
 
-    map.set("guidedReview_readComment", async (args) => {
+    map.set("guidedReview_readComment", async (args, _signal, context) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
+      session.notifyExternalMcpActivity(context);
       return session.readComment();
     });
 
-    map.set("guidedReview_captureCodeChanges", async (args) => {
+    map.set("guidedReview_captureCodeChanges", async (args, _signal, context) => {
       const session = await this.getOrLoadSession(String(args.session ?? ""));
+      session.notifyExternalMcpActivity(context);
       const files = Array.isArray(args.files)
         ? (args.files as Array<{ file: string; ranges?: string[] }>)
         : [];
@@ -1625,6 +1650,7 @@ export class ReviewHost implements vscode.Disposable {
               const result = await handler(
                 (options.input ?? {}) as Record<string, unknown>,
                 controller.signal,
+                { source: "vscode-lm", clientInfo: { name: "VS Code Chat" } },
               );
               return new this.vscodeApi.LanguageModelToolResult([
                 new this.vscodeApi.LanguageModelTextPart(

@@ -63,6 +63,18 @@ export interface T3ThreadSummary {
   updatedAt?: string | null;
 }
 
+export type LastAgentKind = "acp" | "t3" | "mcp" | "vscode-lm";
+
+export interface LastAgentRecord {
+  kind: LastAgentKind;
+  label: string;
+  version?: string | null;
+  agentId?: string | null;
+  sessionId?: string | null;
+  threadId?: string | null;
+  lastSeenAt: string;
+}
+
 export interface SelectionQuote {
   text: string;
   source: string;

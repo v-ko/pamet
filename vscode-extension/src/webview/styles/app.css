@@ -1482,7 +1482,7 @@ mark.pr-mark.added {
   gap: 3px;
 }
 
-.pr-t3-suggest-banner {
+.pr-last-agent-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1490,7 +1490,17 @@ mark.pr-mark.added {
   padding: 6px 8px;
   margin-bottom: 8px;
   border-radius: var(--pr-radius-sm);
-  border: 1px solid var(--pr-accent);
-  background: rgba(110, 170, 255, 0.1);
+  border: 1px solid var(--pr-border);
+  background: var(--pr-surface-subtle);
   font-size: 12px;
+}
+
+.pr-last-agent-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.pr-t3-filter-input {
+  width: 100%;
+  margin-bottom: 4px;
 }

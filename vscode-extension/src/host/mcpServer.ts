@@ -6,6 +6,7 @@
  * 2. External MCP clients (Antigravity, Claude, Codex, T3 Code) with SSE keepalives for long waits.
  */
 
+import * as crypto from "node:crypto";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -15,10 +16,36 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
+export interface McpClientInfo {
+  name: string;
+  version?: string;
+}
+
+export interface McpCallContext {
+  source: "mcp" | "vscode-lm";
+  sessionId?: string;
+  clientInfo?: McpClientInfo;
+}
+
 export type McpToolHandler = (
   args: Record<string, unknown>,
   signal: AbortSignal,
+  context?: McpCallContext,
 ) => Promise<unknown>;
+
+const MAX_TRACKED_SESSIONS = 128;
+
+function parseClientInfo(raw: unknown): McpClientInfo | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const name = typeof rec.name === "string" ? rec.name.trim() : "";
+  if (!name) return undefined;
+  const version =
+    typeof rec.version === "string" && rec.version.trim()
+      ? rec.version.trim()
+      : undefined;
+  return version ? { name, version } : { name };
+}
 
 const SUPPORTED_VERSIONS = new Set([
   "2024-11-05",
@@ -40,6 +67,11 @@ export class McpHttpServer {
   private boundPort = 0;
   private startPromise: Promise<number> | null = null;
   private readonly inFlight = new Map<string, AbortController>();
+  private readonly sessions = new Map<
+    string,
+    { clientInfo?: McpClientInfo; lastSeenAt: number }
+  >();
+  private lastInitializedClient: McpClientInfo | null = null;
 
   constructor(
     private readonly serverInfo: { name: string; version: string },
@@ -102,6 +134,8 @@ export class McpHttpServer {
       controller.abort();
     }
     this.inFlight.clear();
+    this.sessions.clear();
+    this.lastInitializedClient = null;
     const server = this.server;
     this.server = null;
     this.boundPort = 0;
@@ -132,14 +166,19 @@ export class McpHttpServer {
       return;
     }
 
-    if (req.method === "GET" || req.method === "DELETE") {
-      res.writeHead(405, { Allow: "POST" });
+    if (req.method === "DELETE") {
+      const sid =
+        typeof req.headers["mcp-session-id"] === "string"
+          ? req.headers["mcp-session-id"].trim()
+          : "";
+      if (sid) this.sessions.delete(sid);
+      res.writeHead(200);
       res.end();
       return;
     }
 
     if (req.method !== "POST") {
-      res.writeHead(405, { Allow: "POST" });
+      res.writeHead(405, { Allow: "POST, DELETE" });
       res.end();
       return;
     }
@@ -203,7 +242,12 @@ export class McpHttpServer {
       return;
     }
 
-    const clientKey = String(req.headers["mcp-session-id"] ?? "default");
+    const rawSessionId =
+      typeof req.headers["mcp-session-id"] === "string" &&
+      req.headers["mcp-session-id"].trim()
+        ? req.headers["mcp-session-id"].trim()
+        : undefined;
+    const clientKey = rawSessionId ?? "default";
 
     if (rpc.method === "notifications/cancelled") {
       const targetId = rpc.params?.requestId as string | number | undefined;
@@ -220,11 +264,33 @@ export class McpHttpServer {
       const protocolVersion = SUPPORTED_VERSIONS.has(requested)
         ? requested
         : "2025-03-26";
-      this.sendJsonRpc(res, id, {
-        protocolVersion,
-        capabilities: { tools: {} },
-        serverInfo: this.serverInfo,
+      const clientInfo = parseClientInfo(rpc.params?.clientInfo);
+      const sessionId = rawSessionId ?? crypto.randomUUID();
+      if (
+        !this.sessions.has(sessionId) &&
+        this.sessions.size >= MAX_TRACKED_SESSIONS
+      ) {
+        const oldestKey = this.sessions.keys().next().value;
+        if (oldestKey) this.sessions.delete(oldestKey);
+      }
+      this.sessions.set(sessionId, {
+        clientInfo,
+        lastSeenAt: Date.now(),
       });
+      if (clientInfo) {
+        this.lastInitializedClient = clientInfo;
+      }
+      this.sendJsonRpc(
+        res,
+        id,
+        {
+          protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: this.serverInfo,
+        },
+        undefined,
+        { "Mcp-Session-Id": sessionId },
+      );
       return;
     }
 
@@ -282,8 +348,21 @@ export class McpHttpServer {
         }, 15000);
       }
 
+      const trackedSession = rawSessionId
+        ? this.sessions.get(rawSessionId)
+        : undefined;
+      if (trackedSession) trackedSession.lastSeenAt = Date.now();
+      const clientInfo = rawSessionId
+        ? trackedSession?.clientInfo
+        : (this.lastInitializedClient ?? undefined);
+      const callContext: McpCallContext = {
+        source: "mcp",
+        ...(rawSessionId && { sessionId: rawSessionId }),
+        ...(clientInfo && { clientInfo }),
+      };
+
       try {
-        const result = await handler(args, controller.signal);
+        const result = await handler(args, controller.signal, callContext);
         const toolPayload = {
           content: [
             {
@@ -345,12 +424,16 @@ export class McpHttpServer {
     id: string | number | null,
     result?: unknown,
     error?: { code: number; message: string },
+    extraHeaders?: Record<string, string>,
   ): void {
     if (res.writableEnded) return;
     const body = error
       ? { jsonrpc: "2.0", id, error }
       : { jsonrpc: "2.0", id, result };
-    res.writeHead(200, { "Content-Type": "application/json" });
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      ...extraHeaders,
+    });
     res.end(JSON.stringify(body));
   }
 }

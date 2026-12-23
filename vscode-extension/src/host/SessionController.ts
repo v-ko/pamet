@@ -54,13 +54,14 @@ import type {
   AcpStatus,
   AgentState,
   ChatPart,
+  LastAgentRecord,
   LocalAssetMap,
   PermissionOptionView,
   ReaderRequest,
   SessionEvent,
   T3Status,
-  T3ThreadSummary,
 } from "@shared/model/types";
+import type { McpCallContext } from "./mcpServer";
 import { SessionEventStream } from "./eventStream";
 import { WebviewStoreBridge, type WebviewTransport } from "./WebviewStoreBridge";
 import {
@@ -131,6 +132,7 @@ interface PersistedSessionFile {
   pinned?: boolean;
   t3ThreadId?: string;
   acpBinding?: { agentId: string; sessionId: string };
+  lastAgent?: LastAgentRecord;
 }
 
 interface UndoEntry {
@@ -244,8 +246,8 @@ export class SessionController {
   private t3UnsubThread: (() => void) | null = null;
   private t3UnsubShell: (() => void) | null = null;
   private t3ContextHeaderSent = false;
-  private t3SuggestedThread: T3ThreadSummary | null = null;
-  private t3DismissedSuggestedId: string | null = null;
+  private lastAgent: LastAgentRecord | null = null;
+  private lastAgentHintDismissed = false;
 
   private serial: Promise<unknown> = Promise.resolve();
   private saveQueue: Promise<unknown> = Promise.resolve();
@@ -331,6 +333,30 @@ export class SessionController {
     this.nextId = Math.max(1, persisted?.nextId ?? 1);
     this.pinned = Boolean(persisted?.pinned);
     this.acpSavedBinding = persisted?.acpBinding ?? null;
+    this.lastAgent = persisted?.lastAgent ?? null;
+    if (!this.lastAgent && persisted?.t3ThreadId) {
+      const summary = this.hooks.t3Bridge?.getThreadSummary(
+        persisted.t3ThreadId,
+        this.workspaceRoots(),
+      );
+      this.lastAgent = {
+        kind: "t3",
+        label: summary?.title ?? persisted.t3ThreadId,
+        threadId: persisted.t3ThreadId,
+        lastSeenAt: new Date().toISOString(),
+      };
+    } else if (!this.lastAgent && persisted?.acpBinding) {
+      const presetLabel =
+        this.acpPresets.find((p) => p.id === persisted!.acpBinding!.agentId)
+          ?.label ?? persisted.acpBinding.agentId;
+      this.lastAgent = {
+        kind: "acp",
+        label: presetLabel,
+        agentId: persisted.acpBinding.agentId,
+        sessionId: persisted.acpBinding.sessionId,
+        lastSeenAt: new Date().toISOString(),
+      };
+    }
     this.documentSnapshot = persisted?.documentSnapshot ?? this.documentText;
     if (persisted?.pendingEvents?.length) {
       for (const ev of persisted.pendingEvents) this.eventStream.push(ev);
@@ -443,7 +469,19 @@ export class SessionController {
             this.t3ThreadId,
             this.workspaceRoots(),
           );
-          if (summary) this.t3ThreadTitle = summary.title;
+          if (summary) {
+            this.t3ThreadTitle = summary.title;
+            if (
+              this.lastAgent?.kind === "t3" &&
+              this.lastAgent.threadId === this.t3ThreadId &&
+              this.lastAgent.label !== summary.title
+            ) {
+              this.lastAgent = {
+                ...this.lastAgent,
+                label: summary.title,
+              };
+            }
+          }
         }
         this.syncSessionEntity();
       });
@@ -1084,28 +1122,62 @@ export class SessionController {
     await this.savePersisted();
   }
 
-  dismissT3Suggestion(): void {
-    if (this.t3SuggestedThread) {
-      this.t3DismissedSuggestedId = this.t3SuggestedThread.threadId;
-      this.t3SuggestedThread = null;
+  dismissLastAgentHint(): void {
+    if (!this.lastAgentHintDismissed) {
+      this.lastAgentHintDismissed = true;
       this.syncSessionEntity();
     }
   }
 
   /**
-   * Called when an external MCP tool mutates this session without an attached
-   * T3 thread or ACP agent. If exactly one workspace T3 thread is running,
-   * surfaces a 1-click attach suggestion banner in the chat pane.
+   * Called when an external MCP / VS Code LM tool interacts with this session
+   * without an attached T3 thread or ACP agent. Automatically records the MCP
+   * client identity from `initialize` (`clientInfo`).
    */
-  notifyExternalMcpActivity(): void {
-    if (this.t3ThreadId || this.acpSession || !this.hooks.t3Bridge) return;
-    const candidate = this.hooks.t3Bridge.findSingleRunningWorkspaceThread(
-      this.workspaceRoots(),
-    );
-    if (!candidate || candidate.threadId === this.t3DismissedSuggestedId) return;
-    if (this.t3SuggestedThread?.threadId === candidate.threadId) return;
-    this.t3SuggestedThread = candidate;
-    this.syncSessionEntity();
+  notifyExternalMcpActivity(context?: McpCallContext): void {
+    if (this.t3ThreadId || this.acpSession) return;
+
+    let changed = false;
+    let shouldPersist = false;
+    const now = new Date().toISOString();
+
+    if (context?.clientInfo?.name) {
+      const kind = context.source === "vscode-lm" ? "vscode-lm" : "mcp";
+      const label = context.clientInfo.name;
+      const version = context.clientInfo.version ?? null;
+      const identityChanged =
+        this.lastAgent?.kind !== kind ||
+        this.lastAgent.label !== label ||
+        (this.lastAgent.version ?? null) !== version;
+      this.lastAgent = {
+        kind,
+        label,
+        version,
+        lastSeenAt: now,
+      };
+      if (identityChanged) {
+        this.lastAgentHintDismissed = false;
+      }
+      changed = true;
+      shouldPersist = true;
+    } else if (context && !this.lastAgent) {
+      const kind = context.source === "vscode-lm" ? "vscode-lm" : "mcp";
+      this.lastAgent = {
+        kind,
+        label: kind === "vscode-lm" ? "VS Code Chat" : "External MCP client",
+        lastSeenAt: now,
+      };
+      this.lastAgentHintDismissed = false;
+      changed = true;
+      shouldPersist = true;
+    }
+
+    if (changed) {
+      this.syncSessionEntity();
+    }
+    if (shouldPersist) {
+      void this.savePersisted();
+    }
   }
 
   private attachT3ThreadInternal(threadId: string, persistNeeded: boolean): void {
@@ -1122,7 +1194,13 @@ export class SessionController {
     this.t3Status = bridge.isConnected ? "attached" : "connecting";
     this.t3Error = null;
     this.t3ContextHeaderSent = false;
-    this.t3SuggestedThread = null;
+    this.lastAgent = {
+      kind: "t3",
+      label: this.t3ThreadTitle,
+      threadId,
+      lastSeenAt: new Date().toISOString(),
+    };
+    this.lastAgentHintDismissed = false;
     this.recomputeAgentState();
 
     this.t3UnsubThread = bridge.subscribeThread(threadId, {
@@ -1162,6 +1240,20 @@ export class SessionController {
     this.t3ThreadTitle = update.title || this.t3ThreadId;
     this.t3Status = update.status;
     this.t3Error = update.error;
+    if (
+      this.t3ThreadId &&
+      this.lastAgent?.kind === "t3" &&
+      this.lastAgent.threadId === this.t3ThreadId &&
+      this.t3ThreadTitle &&
+      this.lastAgent.label !== this.t3ThreadTitle
+    ) {
+      this.lastAgent = {
+        ...this.lastAgent,
+        label: this.t3ThreadTitle,
+        lastSeenAt: new Date().toISOString(),
+      };
+      void this.savePersisted();
+    }
 
     const changes: Change[] = [];
     const desiredMsgIds = new Set<string>();
@@ -1350,6 +1442,14 @@ export class SessionController {
           onSessionReady: (sessionId) => {
             if (!isCurrent()) return;
             this.acpSavedBinding = { agentId: preset.id, sessionId };
+            this.lastAgent = {
+              kind: "acp",
+              label: preset.label,
+              agentId: preset.id,
+              sessionId,
+              lastSeenAt: new Date().toISOString(),
+            };
+            this.lastAgentHintDismissed = false;
             this.syncSessionEntity();
             void this.savePersisted();
           },
@@ -1860,9 +1960,8 @@ export class SessionController {
       t3_status: this.t3Status,
       t3_error: this.t3Error,
       t3_threads_json: JSON.stringify(t3Threads),
-      t3_suggested_thread_json: this.t3SuggestedThread
-        ? JSON.stringify(this.t3SuggestedThread)
-        : null,
+      last_agent_json: this.lastAgent ? JSON.stringify(this.lastAgent) : null,
+      last_agent_hint_dismissed: this.lastAgentHintDismissed,
       pending_request_json: this.pendingRequest
         ? JSON.stringify(this.pendingRequest)
         : null,
@@ -2294,6 +2393,7 @@ export class SessionController {
         pinned: this.pinned,
         ...(this.t3ThreadId && { t3ThreadId: this.t3ThreadId }),
         ...(this.acpSavedBinding && { acpBinding: this.acpSavedBinding }),
+        ...(this.lastAgent && { lastAgent: this.lastAgent }),
       };
 
       const tmp = `${this.storePath}.${crypto.randomUUID()}.tmp`;

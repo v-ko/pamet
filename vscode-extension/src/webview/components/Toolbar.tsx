@@ -26,8 +26,11 @@ export const Toolbar: React.FC<ToolbarProps> = observer(
     const doc = replica.document;
     const presets = session?.acpPresets ?? [];
     const t3Threads = session?.t3Threads ?? [];
+    const lastAgent = session?.lastAgent ?? null;
 
     const [menuOpen, setMenuOpen] = useState(false);
+    const [copiedPrompt, setCopiedPrompt] = useState(false);
+    const [t3Query, setT3Query] = useState("");
     const [showAddForm, setShowAddForm] = useState(false);
     const [formLabel, setFormLabel] = useState("");
     const [formTransport, setFormTransport] = useState<AcpTransportKind>("stdio");
@@ -79,15 +82,19 @@ export const Toolbar: React.FC<ToolbarProps> = observer(
       if (session.data.acp_status === "connecting") {
         return `${session.data.acp_agent_label ?? "ACP"} connecting…`;
       }
+      const mcpClientName =
+        lastAgent && (lastAgent.kind === "mcp" || lastAgent.kind === "vscode-lm")
+          ? lastAgent.label
+          : "MCP";
       switch (session.data.agent_state) {
         case "acp-running":
           return `${session.data.acp_agent_label ?? "ACP"} working`;
         case "acp-idle":
           return `${session.data.acp_agent_label ?? "ACP"} connected`;
         case "listening":
-          return "MCP listening";
+          return `${mcpClientName} listening`;
         case "working":
-          return "MCP working";
+          return `${mcpClientName} working`;
         default:
           return session.data.t3_connected ? "Attach thread / ACP" : "No agent";
       }
@@ -240,7 +247,11 @@ export const Toolbar: React.FC<ToolbarProps> = observer(
               <button
                 type="button"
                 className={`pr-agent-pill pr-agent-pill-btn ${agentTone}`}
-                title="Choose a T3 Code thread or configure an ACP endpoint"
+                title={
+                  lastAgent && !isT3Attached && !isAcpConnected
+                    ? `Choose a T3 Code thread or ACP endpoint (last: ${lastAgent.label})`
+                    : "Choose a T3 Code thread or configure an ACP endpoint"
+                }
                 aria-expanded={menuOpen}
                 onClick={() => setMenuOpen((v) => !v)}
               >
@@ -255,6 +266,85 @@ export const Toolbar: React.FC<ToolbarProps> = observer(
                   role="dialog"
                   aria-label="Connect T3 Thread or ACP Endpoint"
                 >
+                  {!isT3Attached && !isAcpConnected && lastAgent && (
+                    <div className="pr-agent-popover-active">
+                      <div className="pr-agent-active-meta">
+                        <strong>
+                          Last ({lastAgent.kind.toUpperCase()}):{" "}
+                          {lastAgent.label}
+                        </strong>
+                        {lastAgent.version && (
+                          <span className="pr-muted-mono">
+                            v{lastAgent.version}
+                          </span>
+                        )}
+                      </div>
+                      <div className="pr-btn-group">
+                        {lastAgent.kind === "acp" && lastAgent.agentId && (
+                          <button
+                            type="button"
+                            className="pr-btn pr-btn-primary pr-btn-sm"
+                            disabled={local.isBusy("agent")}
+                            onClick={() => {
+                              void runHostProcedure(local, "agent", () =>
+                                host.call({
+                                  command: "connectAcp",
+                                  agentId: lastAgent.agentId!,
+                                  ...(lastAgent.sessionId && {
+                                    sessionId: lastAgent.sessionId,
+                                  }),
+                                }),
+                              ).then((res) => {
+                                if (res !== undefined) setMenuOpen(false);
+                              });
+                            }}
+                          >
+                            Resume
+                          </button>
+                        )}
+                        {lastAgent.kind === "t3" && lastAgent.threadId && (
+                          <button
+                            type="button"
+                            className="pr-btn pr-btn-primary pr-btn-sm"
+                            disabled={
+                              !session.data.t3_connected ||
+                              local.isBusy("agent")
+                            }
+                            onClick={() => {
+                              void runHostProcedure(local, "agent", () =>
+                                host.call({
+                                  command: "attachT3Thread",
+                                  threadId: lastAgent.threadId!,
+                                }),
+                              ).then((res) => {
+                                if (res !== undefined) setMenuOpen(false);
+                              });
+                            }}
+                          >
+                            Attach
+                          </button>
+                        )}
+                        {(lastAgent.kind === "mcp" ||
+                          lastAgent.kind === "vscode-lm") && (
+                          <button
+                            type="button"
+                            className="pr-btn pr-btn-sm"
+                            onClick={() => {
+                              void host
+                                .call({ command: "copyReconnectPrompt" })
+                                .then(() => {
+                                  setCopiedPrompt(true);
+                                  setTimeout(() => setCopiedPrompt(false), 1800);
+                                });
+                            }}
+                          >
+                            {copiedPrompt ? "Copied" : "Copy prompt"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   {(isT3Attached || isAcpConnected) && (
                     <div className="pr-agent-popover-active">
                       <div className="pr-agent-active-meta">
@@ -322,47 +412,77 @@ export const Toolbar: React.FC<ToolbarProps> = observer(
                         No active T3 threads found.
                       </div>
                     ) : (
-                      <div className="pr-agent-list">
-                        {t3Threads.slice(0, 20).map((th) => {
-                          const selected =
-                            session.data.t3_thread_id === th.threadId;
-                          return (
-                            <button
-                              key={th.threadId}
-                              type="button"
-                              className={`pr-agent-item${selected ? " active" : ""}`}
-                              disabled={local.isBusy("agent")}
-                              onClick={() => {
-                                void runHostProcedure(local, "agent", () =>
-                                  host.call({
-                                    command: "attachT3Thread",
-                                    threadId: th.threadId,
-                                  }),
-                                ).then((res) => {
-                                  if (res !== undefined) setMenuOpen(false);
-                                });
-                              }}
-                            >
-                              <span
-                                className={`pr-thread-dot ${
-                                  th.isWaiting
-                                    ? "waiting"
-                                    : th.isRunning
-                                      ? "running"
-                                      : "idle"
-                                }`}
-                              />
-                              <span className="pr-agent-item-title">
-                                {th.title}
-                              </span>
-                              <span className="pr-agent-item-meta">
-                                {th.branch ? th.branch : ""}
-                                {th.workspaceMatch ? " · here" : ""}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                      <>
+                        {t3Threads.length > 6 && (
+                          <input
+                            type="search"
+                            className="pr-input pr-t3-filter-input"
+                            placeholder="Filter T3 threads…"
+                            aria-label="Filter T3 threads"
+                            value={t3Query}
+                            onChange={(e) => setT3Query(e.target.value)}
+                          />
+                        )}
+                        <div className="pr-agent-list">
+                          {(() => {
+                            const q = t3Query.trim().toLowerCase();
+                            const filtered = q
+                              ? t3Threads.filter(
+                                  (th) =>
+                                    th.title.toLowerCase().includes(q) ||
+                                    (th.branch ?? "").toLowerCase().includes(q) ||
+                                    th.threadId.toLowerCase().includes(q),
+                                )
+                              : t3Threads;
+                            if (filtered.length === 0) {
+                              return (
+                                <div className="pr-agent-empty">
+                                  No matching T3 threads.
+                                </div>
+                              );
+                            }
+                            return filtered.slice(0, 30).map((th) => {
+                              const selected =
+                                session.data.t3_thread_id === th.threadId;
+                              return (
+                                <button
+                                  key={th.threadId}
+                                  type="button"
+                                  className={`pr-agent-item${selected ? " active" : ""}`}
+                                  disabled={local.isBusy("agent")}
+                                  onClick={() => {
+                                    void runHostProcedure(local, "agent", () =>
+                                      host.call({
+                                        command: "attachT3Thread",
+                                        threadId: th.threadId,
+                                      }),
+                                    ).then((res) => {
+                                      if (res !== undefined) setMenuOpen(false);
+                                    });
+                                  }}
+                                >
+                                  <span
+                                    className={`pr-thread-dot ${
+                                      th.isWaiting
+                                        ? "waiting"
+                                        : th.isRunning
+                                          ? "running"
+                                          : "idle"
+                                    }`}
+                                  />
+                                  <span className="pr-agent-item-title">
+                                    {th.title}
+                                  </span>
+                                  <span className="pr-agent-item-meta">
+                                    {th.branch ? th.branch : ""}
+                                    {th.workspaceMatch ? " · here" : ""}
+                                  </span>
+                                </button>
+                              );
+                            });
+                          })()}
+                        </div>
+                      </>
                     )}
                   </div>
 

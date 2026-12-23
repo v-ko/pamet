@@ -44,6 +44,7 @@ import type {
 import type {
   AcpAgentPreset,
   DiffHunkView,
+  LastAgentRecord,
   LocalAssetMap,
   PermissionOptionView,
   ReaderRequest,
@@ -95,9 +96,9 @@ export class SessionViewState extends ProjectedViewState {
     return safeJsonParse<T3ThreadSummary[]>(this.data.t3_threads_json, []);
   }
 
-  @computed get t3SuggestedThread(): T3ThreadSummary | null {
-    return safeJsonParse<T3ThreadSummary | null>(
-      this.data.t3_suggested_thread_json,
+  @computed get lastAgent(): LastAgentRecord | null {
+    return safeJsonParse<LastAgentRecord | null>(
+      this.data.last_agent_json,
       null,
     );
   }

@@ -57,15 +57,43 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 export function isSubagentT3Thread(thread: Record<string, unknown>): boolean {
   const id = String(thread.id ?? "");
-  if (id.startsWith("thread:delegated-task:")) return true;
-  if (thread.parentThreadId) return true;
+  if (
+    id.startsWith("thread:delegated-task:") ||
+    id.startsWith("thread:subagent:")
+  ) {
+    return true;
+  }
   if (thread.relationshipToParent === "subagent") return true;
+  if (thread.parentThreadId && thread.relationshipToParent !== "fork") {
+    return true;
+  }
   const lineage = asRecord(thread.lineage);
   return lineage?.relationshipToParent === "subagent";
 }
 
 export function isActiveT3Thread(thread: Record<string, unknown>): boolean {
-  return thread.archivedAt == null && thread.deletedAt == null;
+  if (thread.archivedAt != null || thread.deletedAt != null) return false;
+  if (typeof thread.settledAt === "string" && thread.settledAt.trim()) {
+    const settledMs = Date.parse(thread.settledAt);
+    const unsettledMs =
+      typeof thread.unsettledAt === "string" && thread.unsettledAt.trim()
+        ? Date.parse(thread.unsettledAt)
+        : NaN;
+    if (
+      !Number.isFinite(unsettledMs) ||
+      !Number.isFinite(settledMs) ||
+      settledMs >= unsettledMs
+    ) {
+      return false;
+    }
+  }
+  if (typeof thread.snoozedUntil === "string" && thread.snoozedUntil.trim()) {
+    const snoozedUntilMs = Date.parse(thread.snoozedUntil);
+    if (!Number.isFinite(snoozedUntilMs) || snoozedUntilMs > Date.now()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function mapT3PendingPermission(

@@ -13,7 +13,6 @@ import { probeAcpEndpointSessions } from "@host/acp/AcpClientManager";
 import {
   ChatMessageEntity,
   PermissionRequestEntity,
-  ReviewSession,
 } from "@shared/model/entities";
 
 async function waitUntil(
@@ -98,7 +97,49 @@ describe("Local T3 Code Bridge + Generic ACP session/list & session/load", () =>
                         activeRunId: "run-1",
                         updatedAt: "2026-12-14T12:00:00Z",
                       },
+                      {
+                        id: "thread-2",
+                        title: "Older Completed Review",
+                        projectId: "proj-1",
+                        branch: "master",
+                        status: "completed",
+                        updatedAt: "2026-12-13T10:00:00Z",
+                      },
+                      {
+                        id: "thread:subagent:abc123",
+                        title: "Hidden Subagent",
+                        projectId: "proj-1",
+                        status: "idle",
+                        updatedAt: "2026-12-14T11:00:00Z",
+                      },
+                      {
+                        id: "thread-settled",
+                        title: "Settled Thread",
+                        projectId: "proj-1",
+                        status: "completed",
+                        settledAt: "2026-12-14T10:00:00Z",
+                        updatedAt: "2026-12-14T10:00:00Z",
+                      },
+                      {
+                        id: "thread-snoozed",
+                        title: "Snoozed Thread",
+                        projectId: "proj-1",
+                        status: "idle",
+                        snoozedUntil: "2099-01-01T00:00:00Z",
+                        updatedAt: "2026-12-14T09:00:00Z",
+                      },
                     ],
+                    archivedThreads: [],
+                  },
+                },
+                // Real T3 v0.1.12 emits project-only snapshot patches with empty threads/archivedThreads arrays!
+                {
+                  kind: "snapshot",
+                  resolvedRepositoryIdentityRoots: [tmp],
+                  snapshot: {
+                    projects: [{ id: "proj-1", workspaceRoot: tmp }],
+                    threads: [],
+                    archivedThreads: [],
                   },
                 },
               ],
@@ -206,6 +247,13 @@ describe("Local T3 Code Bridge + Generic ACP session/list & session/load", () =>
     bridge.start();
     await waitUntil(() => bridge.isConnected);
 
+    // Follow-up project-only snapshot patch (threads: []) must NOT clear threads,
+    // and subagent threads must be filtered out.
+    expect(bridge.listThreads([tmp]).map((t) => t.threadId)).toEqual([
+      "thread-1",
+      "thread-2",
+    ]);
+
     const makeSession = () =>
       new SessionController("plan", storageRoot, docPath, {
         isDocumentDirty: () => false,
@@ -219,11 +267,6 @@ describe("Local T3 Code Bridge + Generic ACP session/list & session/load", () =>
     const ctrl = makeSession();
     cleanups.push(async () => ctrl.dispose());
     await ctrl.initialize();
-
-    // Unattached MCP activity detects the single running workspace T3 thread for 1-click attach
-    ctrl.notifyExternalMcpActivity();
-    const sessBefore = ctrl.store.findOne({ id: "session:plan" }) as ReviewSession;
-    expect(sessBefore._data.t3_suggested_thread_json).toContain("Design Reviewer");
 
     // Attach T3 thread -> live chat messages + permission prompt project into SivKit store
     await ctrl.attachT3Thread("thread-1");

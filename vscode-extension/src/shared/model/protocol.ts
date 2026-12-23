@@ -87,7 +87,8 @@ export type WebviewCommandPayload =
   | { command: "attachT3Thread"; threadId: string }
   | { command: "detachT3Thread" }
   | { command: "openT3Thread"; threadId?: string }
-  | { command: "dismissT3Suggestion" }
+  | { command: "dismissLastAgentHint" }
+  | { command: "copyReconnectPrompt" }
   | {
       command: "resolvePermission";
       requestId: string;

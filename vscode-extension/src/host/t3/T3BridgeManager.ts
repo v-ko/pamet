@@ -172,22 +172,6 @@ export class T3BridgeManager {
     return deriveT3ThreadSummary(thread, this.projectRootsMap(), workspaceRoots);
   }
 
-  /**
-   * Returns the single currently-running non-subagent T3 thread matching this workspace,
-   * or null if 0 or >1 threads are running (avoids ambiguous auto-suggestions).
-   */
-  findSingleRunningWorkspaceThread(
-    workspaceRoots: readonly string[],
-  ): T3ThreadSummary | null {
-    if (!this.connected) return null;
-    const all = this.listThreads(workspaceRoots);
-    const matchingRunning = all.filter((t) => t.isRunning && t.workspaceMatch);
-    if (matchingRunning.length === 1) return matchingRunning[0];
-    if (matchingRunning.length > 1) return null;
-    const anyRunning = all.filter((t) => t.isRunning);
-    return anyRunning.length === 1 ? anyRunning[0] : null;
-  }
-
   desktopUrlForThread(threadId: string): string | null {
     return buildT3DesktopUrl(threadId, this.currentEnvironmentId);
   }
@@ -389,10 +373,12 @@ export class T3BridgeManager {
                 typeof rec.snapshot === "object"
               ) {
                 const snap = rec.snapshot as Record<string, unknown>;
+                const hasThreads =
+                  (Array.isArray(snap.threads) && snap.threads.length > 0) ||
+                  (Array.isArray(snap.archivedThreads) &&
+                    snap.archivedThreads.length > 0);
                 const isProjectOnly =
-                  "resolvedRepositoryIdentityRoots" in rec &&
-                  !Array.isArray(snap.threads) &&
-                  !Array.isArray(snap.archivedThreads);
+                  "resolvedRepositoryIdentityRoots" in rec && !hasThreads;
                 this.applyShellSnapshot(snap, isProjectOnly);
                 done();
               } else if (kind === "events" && Array.isArray(rec.events)) {

@@ -39,7 +39,8 @@ export interface ReviewSessionData extends EntityData {
   t3_status: T3Status;
   t3_error: string | null;
   t3_threads_json: string;
-  t3_suggested_thread_json: string | null;
+  last_agent_json: string | null;
+  last_agent_hint_dismissed: boolean;
   pending_request_json: string | null;
   delivered_request_id: string | null;
   can_undo: boolean;
